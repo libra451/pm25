@@ -203,12 +203,12 @@ function render() {
     const best = [...Array(n)].map((_, k) => Math.min(...acc.rows.map(r => r.mae[k])));
     accHtml = `<div style="overflow-x:auto"><table>
       <tr><th>방식</th>${[...Array(n)].map((_, k) => `<th>${k + 1}일 뒤</th>`).join("")}<th>평균</th></tr>
-      ${acc.rows.map(r => `<tr class="${r.name === "LSTM" ? "me" : ""}">
+      ${acc.rows.map(r => `<tr class="${r.me ? "me" : ""}">
         <td>${r.name.replace(/^기준선([A-Z]) /, "$1. ")}</td>
         ${r.mae.map((v, k) => `<td class="${v === best[k] ? "best" : ""}">${v.toFixed(1)}</td>`).join("")}
         <td>${(r.mae.reduce((a, b) => a + b, 0) / n).toFixed(1)}</td></tr>`).join("")}
       </table></div>
-      <p class="note">테스트 기간 ${acc.test_period} (기준일 ${acc.test_samples}개)에서 하루 평균 PM2.5를 맞힌 평균 오차(MAE, ㎍/m³).
+      <p class="note">테스트 기간 ${acc.test_period} (기준일 ${acc.test_samples}개)에서 하루 평균 PM2.5를 맞힌 평균 오차(MAE, ㎍/m³)${acc.note ? ", " + acc.note : ""}.
       작을수록 정확하며, 각 열에서 가장 작은 값은 초록색입니다.</p>`;
   }
 
@@ -276,22 +276,22 @@ function render() {
         <h2>예보 방법</h2>
         <dl>
           <dt>자료</dt>
-          <dd>에어코리아 ${DATA.station} 등 6개 측정소 시간별 확정자료${acc && acc.data_period ? ` (${acc.data_period})` : ""}.
+          <dd>에어코리아 ${DATA.station} 등 6개 측정소 시간별 확정자료${acc && acc.data_period ? ` (${acc.data_period})` : ""}, 날씨는 Open-Meteo.
           측정이 빠진 시각은 직전 값으로 채우고, 채운 값은 정답 평가에서 뺐습니다.</dd>
           <dt>모델</dt>
           <dd>LSTM. 지난 7일(168시간) 동안의 모현동 PM2.5, PM10, O₃, NO₂, 시간대, 요일과
-          주변 측정소 5곳(백령도, 군산 신풍동, 부안읍, 김제 요촌동, 전주 팔복동)의 PM2.5를 보고
-          앞으로 7일의 하루 평균을 한 번에 냅니다.</dd>
+          주변 측정소 5곳(백령도, 군산 신풍동, 부안읍, 김제 요촌동, 전주 팔복동)의 PM2.5,
+          그리고 앞으로 7일의 날씨 예보(바람, 비, 습도, 기온, 기압, 구름)를 보고 7일의 하루 평균을 한 번에 냅니다.</dd>
           <dt>한계</dt>
-          <dd>날씨를 반영하지 않고, 측정소 한 곳의 자료만 썼습니다. 며칠 뒤로 갈수록 오차가 커집니다.
-          3일 뒤부터는 실제보다 조금(테스트 기간 평균 약 1 ㎍/m³) 높게 예보하는 경향이 있습니다.
+          <dd>날씨 예보가 틀리면 미세먼지 예보도 같이 틀립니다. 며칠 뒤로 갈수록 날씨 예보가 부정확해져서 오차가 커집니다.
+          모현동 측정소 한 곳을 기준으로 한 예보입니다.
           외출 판단에는 에어코리아 공식 예보를 함께 확인하세요.</dd>
         </dl>
       </section>
     </div>`;
 
   document.getElementById("foot").textContent =
-    `생성 ${DATA.generated_at} · 자료 출처: 한국환경공단 에어코리아`;
+    `생성 ${DATA.generated_at} · 자료 출처: 한국환경공단 에어코리아, 날씨 Open-Meteo (CC BY 4.0)`;
   document.querySelectorAll(".day").forEach(el =>
     el.addEventListener("click", () => { sel = +el.dataset.i; render(); }));
 }

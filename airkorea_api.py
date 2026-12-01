@@ -132,3 +132,30 @@ def fetch_all(term="MONTH"):
                 break
         near_raw[col] = got
     return add_near(main, near_raw), raw
+
+
+# ---------------------------------------------------------------
+# 날씨 예보 (Open-Meteo, 키 필요 없음). 학습 때와 같은 지점·변수·단위.
+# ---------------------------------------------------------------
+WX_LAT, WX_LON = 35.956, 126.957
+WX_VARS = ["temperature_2m", "relative_humidity_2m", "precipitation", "surface_pressure",
+           "cloud_cover", "wind_speed_10m", "wind_direction_10m"]
+
+
+def fetch_weather_forecast():
+    """오늘 0시부터 8일치 시간별 날씨 예보 (한국 시각)"""
+    params = {"latitude": WX_LAT, "longitude": WX_LON, "timezone": "Asia/Seoul",
+              "wind_speed_unit": "ms", "hourly": ",".join(WX_VARS), "forecast_days": 8}
+    for attempt in range(3):
+        try:
+            r = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=60)
+            j = r.json()
+            if r.status_code == 200 and not j.get("error"):
+                df = pd.DataFrame(j["hourly"])
+                print(f"[받기] 날씨 예보 {df['time'].min()} ~ {df['time'].max()}")
+                return df
+            print(f"  날씨 예보: {j.get('reason', r.text[:200])}")
+        except Exception as e:
+            print(f"  날씨 예보 접속 실패 ({e}), 다시 시도 {attempt + 1}/3")
+        time.sleep(3)
+    sys.exit("날씨 예보를 받지 못했습니다.")

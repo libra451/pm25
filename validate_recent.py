@@ -1,6 +1,7 @@
 # validate_recent.py
 # 모델이 한 번도 보지 않은 최근 3개월(실시간 자료)로 예보가 얼마나 맞는지 확인한다.
 #
+#   python fetch_weather.py      (그때 나온 날씨 예보를 최신으로 받기)
 #   python validate_recent.py
 #   → results/recent_validation.json, results/recent_validation.csv
 #
@@ -18,7 +19,9 @@ import torch.nn as nn
 
 from airkorea_api import fetch_all
 
-MODEL = "results/week_model_near.pt"
+MODEL = "results/week_model_wxn.pt"
+PREV = "data/raw/weather_prevruns.csv"     # fetch_weather.py 로 받은 '그때 나온 날씨 예보'
+
 
 
 class WeekLSTM(nn.Module):
@@ -33,10 +36,30 @@ class WeekLSTM(nn.Module):
         return self.fc(self.drop(out[:, -1, :]))
 
 
+class WeekLSTMWx(nn.Module):
+    def __init__(self, n_feat, hidden, n_wx, lead):
+        super().__init__()
+        self.lstm = nn.LSTM(n_feat, hidden, batch_first=True)
+        self.drop = nn.Dropout(0.2)
+        self.head = nn.Sequential(nn.Linear(hidden + n_wx, 64), nn.ReLU(), nn.Dropout(0.2),
+                                  nn.Linear(64, lead))
+
+    def forward(self, x, f):
+        out, _ = self.lstm(x)
+        return self.head(torch.cat([self.drop(out[:, -1, :]), f], dim=1))
+
+
 def evaluate(df, ck):
     feats, lead, din = ck["features"], ck["lead"], ck["days_in"]
     mu, sd = np.array(ck["mu"], np.float32), np.array(ck["sd"], np.float32)
-    model = WeekLSTM(len(feats), ck["hidden"], lead)
+    use_wx = bool(ck.get("weather"))
+    if use_wx:
+        from weather_feat import prevruns_daily
+        w_mu, w_sd = np.array(ck["w_mu"], np.float32), np.array(ck["w_sd"], np.float32)
+        P = prevruns_daily(pd.read_csv(PREV, encoding="utf-8-sig"))
+        model = WeekLSTMWx(len(feats), ck["hidden"], lead * len(w_mu), lead)
+    else:
+        model = WeekLSTM(len(feats), ck["hidden"], lead)
     model.load_state_dict(ck["state"])
     model.eval()
 
@@ -59,7 +82,15 @@ def evaluate(df, ck):
         win = df[df["day"].isin(need)].sort_values("time")
         x = (win[feats].values.astype(np.float32) - mu) / sd
         with torch.no_grad():
-            p = model(torch.tensor(x[None])).numpy()[0] * sd[0] + mu[0]
+            if use_wx:
+                # k일 뒤 날씨 ← k일 전에 나온 예보 (그날 실제로 쓸 수 있던 것보다 조금 오래된 예보)
+                f = np.stack([P[k + 1].reindex([t]).values[0] for k, t in enumerate(tgt)])
+                if np.isnan(f).any():
+                    continue
+                f = ((f - w_mu) / w_sd).astype(np.float32).reshape(1, -1)
+                p = model(torch.tensor(x[None]), torch.tensor(f)).numpy()[0] * sd[0] + mu[0]
+            else:
+                p = model(torch.tensor(x[None])).numpy()[0] * sd[0] + mu[0]
         a = float(din_mean[b])
         c = float(din_mean[need].mean())
         for k, t in enumerate(tgt):
