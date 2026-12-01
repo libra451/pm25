@@ -20,7 +20,9 @@ import torch.nn as nn
 
 ap = argparse.ArgumentParser()
 ap.add_argument("csv", help="prepare.py 형식의 시간별 csv")
-ap.add_argument("--base", default=None, help="기준일 YYYY-MM-DD (기본: 자료의 마지막 온전한 날)")
+ap.add_argument("--base", default=None,
+                help="기준일 YYYY-MM-DD (기본: 한국 시각으로 어제 → 예보는 오늘부터 7일)")
+ap.add_argument("--today", default=None, help="시험용: 오늘 날짜를 이 값으로 본다")
 ap.add_argument("--model", default="results/week_model_near.pt")
 ap.add_argument("--metrics", default="results/week_metrics_near.json")
 ap.add_argument("--station", default="모현동")
@@ -52,17 +54,33 @@ model.eval()
 # 입력 7일 고르기
 # ---------------------------------------------------------------
 df = pd.read_csv(args.csv, encoding="utf-8-sig", parse_dates=["time"])
+
+if args.base:
+    base = pd.Timestamp(args.base)
+else:
+    today = (pd.Timestamp(args.today) if args.today
+             else pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None).normalize())
+    base = today - pd.Timedelta(days=1)
+
+# 입력 7일 = 기준일 6일 전 01시 ~ 기준일 24시(다음날 00시).
+# 아직 안 올라온 시각(예: 자정 직후의 마지막 몇 시간)은 직전 값으로 채우고 결측으로 표시한다.
+hours = pd.date_range(base - pd.Timedelta(days=DAYS_IN - 1) + pd.Timedelta(hours=1),
+                      base + pd.Timedelta(days=1), freq="h")
+win = df.set_index("time").sort_index()
+have = win.index.intersection(hours)
+if len(have) < len(hours) * 0.8:
+    raise SystemExit(f"기준일 {base.date()} 앞 7일 자료가 너무 적습니다 ({len(have)}/{len(hours)}시간). "
+                     "자료를 다시 받아 주세요.")
+added = len(hours) - len(have)
+win = win.reindex(win.index.union(hours)).sort_index().ffill().loc[hours]
+win.loc[~win.index.isin(have), "pm25_missing"] = 1
+win["hour"] = win.index.hour
+win["dow"] = win.index.dayofweek
+win = win.reset_index().rename(columns={"index": "time"})
+if added:
+    print(f"아직 없는 {added}시간은 직전 값으로 채웠습니다")
 df["day"] = (df["time"] - pd.Timedelta(hours=1)).dt.normalize()
-counts = df.groupby("day").size()
-full = counts[counts == 24].index
-
-base = pd.Timestamp(args.base) if args.base else full.max()
 need = pd.date_range(base - pd.Timedelta(days=DAYS_IN - 1), base, freq="D")
-missing = [d.date() for d in need if d not in full]
-if missing:
-    raise SystemExit(f"기준일 {base.date()} 앞 7일 중 24시간이 다 없는 날이 있습니다: {missing}")
-
-win = df[df["day"].isin(need)].sort_values("time")
 x = (win[FEATURES].values.astype(np.float32) - mu) / sd
 with torch.no_grad():
     pred = model(torch.tensor(x[None])).numpy()[0] * sd[0] + mu[0]
