@@ -181,3 +181,36 @@ def fetch_weather_prevruns(past_days=45):
         time.sleep(3)
     print("  ! 지난 날씨 예보를 받지 못해 최근 오차 보정 없이 예보합니다")
     return None
+
+
+CAMS_POINTS = {"iksan": (35.956, 126.957), "yellowsea": (36.5, 124.5)}
+
+
+def fetch_cams_forecast(past_days=45, forecast_days=7):
+    """CAMS 전 지구 대기질 예보 (지난 며칠 + 앞으로 며칠). 받지 못하면 None"""
+    frames = []
+    for name, (lat, lon) in CAMS_POINTS.items():
+        params = {"latitude": lat, "longitude": lon, "domains": "cams_global", "timezone": "Asia/Seoul",
+                  "hourly": "pm2_5,pm10,dust,aerosol_optical_depth",
+                  "past_days": past_days, "forecast_days": forecast_days}
+        got = None
+        for attempt in range(3):
+            try:
+                r = requests.get("https://air-quality-api.open-meteo.com/v1/air-quality", params=params, timeout=60)
+                j = r.json()
+                if r.status_code == 200 and not j.get("error"):
+                    got = pd.DataFrame(j["hourly"])
+                    break
+                print(f"  CAMS {name}: {j.get('reason', r.text[:200])}")
+            except Exception as e:
+                print(f"  CAMS {name} 접속 실패 ({e}), 다시 시도 {attempt + 1}/3")
+            time.sleep(3)
+        if got is None:
+            print("  ! CAMS 예보를 받지 못해 CAMS 없이 예보합니다")
+            return None
+        got["point"] = name
+        frames.append(got)
+    out = pd.concat(frames)
+    last = out.dropna(subset=["pm2_5"])["time"].max()
+    print(f"[받기] CAMS 대기질 예보 {out['time'].min()} ~ {out['time'].max()} (값이 있는 마지막 시각 {last})")
+    return out

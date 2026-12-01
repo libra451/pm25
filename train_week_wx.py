@@ -37,6 +37,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--csv", default="data/processed/모현동_near_clean.csv")
 ap.add_argument("--start", default="2017-01-01")
 ap.add_argument("--seed", type=int, default=42)
+ap.add_argument("--bad-weight", type=float, default=0.0,
+                help="나쁨(35 초과) 날의 오차에 곱할 추가 가중치 (예: 3 → 나쁨 날은 4배로 센다)")
+ap.add_argument("--cls", action="store_true", help="나쁨일 확률을 내는 분류 출력을 함께 학습")
 ap.add_argument("--noise", action="store_true",
                 help="학습 때 날씨에 실제 예보 오차(2025-01~2026-11, 테스트 기간 밖)를 섞는다")
 args = ap.parse_args()
@@ -148,26 +151,54 @@ print(f"[3] 샘플 수 - 학습 {len(Xtr)} / 검증 {len(Xva)} / 테스트 {len(
 # ---------------------------------------------------------------
 # 4) 모델: LSTM으로 지난 7일을 요약하고, 앞으로 7일 날씨를 이어 붙여 7일을 낸다
 # ---------------------------------------------------------------
+BAD = 35.5           # 나쁨 기준 (㎍/㎥, 반올림해서 36 이상)
+
+
 class WeekLSTMWx(nn.Module):
-    def __init__(self, n_feat, hidden, n_wx, lead):
+    def __init__(self, n_feat, hidden, n_wx, lead, cls=False):
         super().__init__()
         self.lstm = nn.LSTM(n_feat, hidden, batch_first=True)
         self.drop = nn.Dropout(0.2)
         self.head = nn.Sequential(nn.Linear(hidden + n_wx, 64), nn.ReLU(), nn.Dropout(0.2),
                                   nn.Linear(64, lead))
+        self.cls = (nn.Sequential(nn.Linear(hidden + n_wx, 64), nn.ReLU(), nn.Dropout(0.2),
+                                  nn.Linear(64, lead)) if cls else None)
 
-    def forward(self, x, f):
+    def forward(self, x, f, with_cls=False):
         out, _ = self.lstm(x)
-        return self.head(torch.cat([self.drop(out[:, -1, :]), f], dim=1))
+        h = torch.cat([self.drop(out[:, -1, :]), f], dim=1)
+        if with_cls:
+            return self.head(h), self.cls(h)
+        return self.head(h)
+
+
+BAD_Z = None          # 정규화 단위의 나쁨 기준 (아래에서 채움)
 
 
 def masked_mse(p, y, m):
     m = m.float()
-    return (((p - y) ** 2) * m).sum() / m.sum().clamp(min=1)
+    w = m
+    if args.bad_weight:
+        w = m * (1 + args.bad_weight * (y > BAD_Z).float())
+    return (((p - y) ** 2) * w).sum() / w.sum().clamp(min=1)
 
 
 T = lambda a: torch.tensor(a).to(device)
-model = WeekLSTMWx(len(FEATURES), HIDDEN, Ftr.shape[1], LEAD).to(device)
+BAD_Z = (BAD - y_mu) / y_sd
+model = WeekLSTMWx(len(FEATURES), HIDDEN, Ftr.shape[1], LEAD, cls=args.cls).to(device)
+bad_tr = ((Ytr > BAD_Z) & Mtr).sum() / Mtr.sum()
+pos_weight = torch.tensor((1 - bad_tr) / max(bad_tr, 1e-3), device=device)
+bce = nn.BCEWithLogitsLoss(reduction="none", pos_weight=pos_weight)
+print(f"    학습 구간 나쁨 비율 {bad_tr * 100:.1f}%  (가중치 {args.bad_weight}, 분류 {'켬' if args.cls else '끔'})")
+
+
+def loss_fn(xb, fb, yb, mb):
+    if not args.cls:
+        return masked_mse(model(xb, fb), yb, mb)
+    reg, logit = model(xb, fb, with_cls=True)
+    mf = mb.float()
+    c = (bce(logit, (yb > BAD_Z).float()) * mf).sum() / mf.sum().clamp(min=1)
+    return masked_mse(reg, yb, mb) + 0.5 * c
 opt = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=1e-4)
 Xtr_t, Ftr_t, Ytr_t, Mtr_t = T(Xtr), T(Ftr), T(Ytr), T(Mtr)
 Xva_t, Fva_t, Yva_t, Mva_t = T(Xva), T(Fva), T(Yva), T(Mva)
@@ -184,7 +215,7 @@ for ep in range(1, EPOCHS + 1):
     for i in range(0, len(perm), BATCH):
         b = perm[i:i + BATCH]
         opt.zero_grad()
-        masked_mse(model(Xtr_t[b], Fep[b]), Ytr_t[b], Mtr_t[b]).backward()
+        loss_fn(Xtr_t[b], Fep[b], Ytr_t[b], Mtr_t[b]).backward()
         opt.step()
     model.eval()
     with torch.no_grad():
@@ -204,6 +235,33 @@ print(f"    검증 MAE가 가장 낮았던 모델 사용 (val MAE {best:.2f})")
 def predict(X, F):
     with torch.no_grad():
         return model(T(X), T(F)).cpu().numpy() * y_sd + y_mu
+
+
+def predict_prob(X, F):
+    with torch.no_grad():
+        return torch.sigmoid(model(T(X), T(F), with_cls=True)[1]).cpu().numpy()
+
+
+def bad_scores(flag, truth, mask):
+    """나쁨 맞힘(적중률), 헛경보(나쁨이라 했는데 아님), CSI(둘 다 반영한 점수)"""
+    f, t = flag[mask], truth[mask]
+    hit, miss, fa = (f & t).sum(), (~f & t).sum(), (f & ~t).sum()
+    return {"hit_rate": float(hit / max(hit + miss, 1)), "false_alarm": float(fa / max(hit + fa, 1)),
+            "csi": float(hit / max(hit + miss + fa, 1)), "n_bad": int(t.sum()), "n_flag": int(f.sum())}
+
+
+# 분류 기준: 검증 구간(예보 같은 날씨)에서 CSI가 가장 높은 확률 기준
+THR = None
+if args.cls:
+    Fva_eval = add_err(Fva, np.random.default_rng(0)) if ERR is not None else Fva
+    pv = predict_prob(Xva, Fva_eval)
+    tv = np.stack([day_mean[b + 1:b + LEAD + 1] for b in Bva]) > BAD
+    best_c = -1
+    for th in np.arange(0.1, 0.95, 0.05):
+        c = bad_scores(pv > th, tv, Mva)["csi"]
+        if c > best_c:
+            best_c, THR = c, float(th)
+    print(f"    검증 구간에서 고른 나쁨 확률 기준 {THR:.2f} (검증 CSI {best_c:.2f}, 나쁨 {int((tv & Mva).sum())}건)")
 
 
 true = np.stack([day_mean[b + 1:b + LEAD + 1] for b in Bte])
@@ -249,6 +307,20 @@ if P is not None:
         res["rows_2024"][name] = [round(x, 2) for x in v]
         print(f"    {name:30s}" + "".join(f"{x:5.1f}" for x in v) + f"  평균 {np.mean(v):.2f}")
     res["n_2024"] = int(ok.sum())
+    tb = true > BAD
+    sc_reg = bad_scores(pred_B > BAD, tb, Mte & ok[:, None])
+    sc_near = bad_scores(np.nan_to_num(pred_N) > BAD, tb, Mte & ok[:, None])
+    print(f"    나쁨 날 (그때 나온 예보, 전체 {sc_reg['n_bad']}건): "
+          f"값으로 판정 적중 {sc_reg['hit_rate'] * 100:.0f}% 헛경보 {sc_reg['false_alarm'] * 100:.0f}% CSI {sc_reg['csi']:.2f}"
+          f" | 날씨없는 모델 적중 {sc_near['hit_rate'] * 100:.0f}% CSI {sc_near['csi']:.2f}")
+    res["bad_reg"], res["bad_near"] = sc_reg, sc_near
+    if args.cls:
+        prob_B = predict_prob(Xte, np.array(FB, np.float32))
+        sc_cls = bad_scores(prob_B > THR, tb, Mte & ok[:, None])
+        print(f"    나쁨 날 확률 판정(기준 {THR:.2f}): 적중 {sc_cls['hit_rate'] * 100:.0f}% "
+              f"헛경보 {sc_cls['false_alarm'] * 100:.0f}% CSI {sc_cls['csi']:.2f} (나쁨이라 한 날 {sc_cls['n_flag']}건)")
+        res["bad_cls"], res["threshold"] = sc_cls, THR
+        res["bad_cls_by_lead"] = [bad_scores(prob_B[:, k] > THR, tb[:, k], (Mte & ok[:, None])[:, k]) for k in range(LEAD)]
     spread = [float(pred_B[ok, k].std() / true[ok & Mte[:, k], k].std()) for k in range(LEAD)]
     print("    예보값 출렁임 ÷ 실제 출렁임 (현실): " + " ".join(f"{x:.2f}" for x in spread))
     res["spread_2024"] = [round(x, 2) for x in spread]
@@ -256,10 +328,12 @@ if P is not None:
 # ---------------------------------------------------------------
 # 6) 저장
 # ---------------------------------------------------------------
-tag = ("n" if args.noise else "") + ("" if args.seed == 42 else f"_s{args.seed}")
+tag = (("n" if args.noise else "") + (f"_bw{args.bad_weight:g}" if args.bad_weight else "")
+       + ("_cls" if args.cls else "") + ("" if args.seed == 42 else f"_s{args.seed}"))
 Path("results").mkdir(exist_ok=True)
 torch.save({"state": best_state, "mu": mu.tolist(), "sd": sd.tolist(), "features": FEATURES,
             "hidden": HIDDEN, "lead": LEAD, "days_in": DAYS_IN, "weather": True,
+            "cls": args.cls, "threshold": THR,
             "w_mu": w_mu.tolist(), "w_sd": w_sd.tolist(), "w_feats": DAY_FEATS},
            f"results/week_model_wx{tag}.pt")
 res.update({"seed": args.seed, "best_val_mae": round(best, 3), "samples": {"train": len(Xtr), "val": len(Xva), "test": len(Xte)},

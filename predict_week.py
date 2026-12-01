@@ -11,6 +11,9 @@
 #   (날씨는 그때 나온 k일 전 예보) 며칠 뒤별 평균 오차를 구해 오늘 예보에서 뺀다.
 #   과거 결과만 쓰므로 미래 정보가 들어가지 않는다.
 #
+# CAMS 2단계 (--cams 를 주면): LSTM 예보에 CAMS 대기질 예보를 더해 며칠 뒤별 선형식으로 최종값을 낸다
+#   (계수: results/stack_cams_coef.json, stack_cams.py 가 만든다). CAMS 값이 없는 날은 LSTM 예보 그대로.
+#
 # 필요한 것: results/week_model_wxn.pt, results/week_metrics_wxn.json (train_week_wx.py --noise)
 
 import argparse
@@ -34,6 +37,8 @@ ap.add_argument("--model", default="results/week_model_wxn.pt")
 ap.add_argument("--metrics", default="results/week_metrics_wxn.json")
 ap.add_argument("--weather", default=None, help="앞으로 7일 날씨 시간별 csv. 날씨 모델일 때 필요")
 ap.add_argument("--prevruns", default=None, help="지난 날씨 예보(previous runs) csv. 주면 최근 오차 보정")
+ap.add_argument("--cams", default=None, help="CAMS 대기질 예보 시간별 csv (지점 iksan, yellowsea)")
+ap.add_argument("--stack", default="results/stack_cams_coef.json")
 ap.add_argument("--station", default="모현동")
 ap.add_argument("--out", default="docs/forecast.json")
 args = ap.parse_args()
@@ -126,6 +131,44 @@ def norm_wx(rows):
 
 
 # ---------------------------------------------------------------
+# CAMS 2단계
+# ---------------------------------------------------------------
+obs_day = df.groupby("day")["pm25"].mean()           # 그날 평균 (채운 값 포함, 학습 때와 같음)
+STACK, CAMS_D = None, None
+if args.cams and Path(args.stack).exists():
+    STACK = json.load(open(args.stack, encoding="utf-8"))
+    c = pd.read_csv(args.cams, encoding="utf-8-sig")
+    c["day"] = pd.to_datetime(c["time"]).dt.normalize()
+    cnt = c.dropna(subset=["pm2_5"]).groupby(["point", "day"]).size().unstack(0)
+    CAMS_D = c.groupby(["point", "day"])[["pm2_5", "dust", "aerosol_optical_depth"]].mean().unstack(0)
+    CAMS_D.columns = [f"cams_{v}_{p_}" for v, p_ in CAMS_D.columns]
+    CAMS_D[(cnt.reindex(CAMS_D.index).fillna(0) < 18).any(axis=1).values] = np.nan   # 하루 18시간 미만이면 비움
+
+
+def stack(b, p, allow=None):
+    """LSTM 예보 p(7개)에 CAMS를 더한 최종값과, 며칠 뒤별 CAMS 사용 여부.
+    allow: 며칠 뒤별로 CAMS를 써도 되는지 (오차 보정용 과거 예보를 오늘 예보와 같은 조건으로 맞출 때)"""
+    if STACK is None:
+        return p, [False] * LEAD
+    out, used = p.copy(), []
+    for k in range(LEAD):
+        cf = STACK["leads"].get(str(k + 1))
+        t = b + pd.Timedelta(days=k + 1)
+        row = {"base_pred": p[k], "obs_base": obs_day.get(b, np.nan),
+               "cams_base": CAMS_D["cams_pm2_5_iksan"].get(b, np.nan)}
+        for col in STACK["cams_cols"]:
+            row[col] = CAMS_D[col].get(t, np.nan)
+        x = np.array([row[cn] for cn in STACK["x_cols"]], dtype=float)
+        if cf is None or np.isnan(x).any() or (allow is not None and not allow[k]):
+            used.append(False)
+            continue
+        z = (x - np.array(cf["mean"])) / np.array(cf["scale"])
+        out[k] = cf["intercept"] + float(np.dot(cf["coef"], z))
+        used.append(True)
+    return np.clip(out, 0, None), used
+
+
+# ---------------------------------------------------------------
 # 오늘 예보
 # ---------------------------------------------------------------
 x, added = input_window(base)
@@ -146,7 +189,10 @@ if USE_WX:
     f = norm_wx(fr.values)
     print("날씨 예보 (하루 평균 풍속 m/s / 강수 mm): "
           + ", ".join(f"{d.month}/{d.day} {wd.at[d, 'wind']:.1f}/{wd.at[d, 'rain']:.0f}" for d in tgt if d in wd.index))
-raw = run(x, f)
+lstm_raw = run(x, f)
+raw, cams_used = stack(base, lstm_raw)
+if STACK is not None:
+    print("CAMS 2단계 적용: " + " ".join(f"{k + 1}일{'O' if u else 'X'}" for k, u in enumerate(cams_used)))
 
 # ---------------------------------------------------------------
 # 최근 오차 보정
@@ -165,7 +211,7 @@ if args.prevruns and USE_WX:
         fp = np.stack([P[k + 1].reindex([t]).values[0] for k, t in enumerate(ts)])
         if np.isnan(fp).any():
             continue
-        pp = run(xp, norm_wx(fp))
+        pp, _ = stack(pb, run(xp, norm_wx(fp)), allow=cams_used)   # 오늘 CAMS를 못 쓴 날은 과거도 빼고
         for k, t in enumerate(ts):
             if issue - pd.Timedelta(days=BIAS_DAYS) <= t < issue and day_cnt.get(t, 0) >= 18:
                 errs[k].append(pp[k] - day_mean[t])
@@ -189,7 +235,7 @@ for k, d in enumerate(tgt):
     if d in day_cnt.index and day_cnt[d] >= 18:
         item["actual"] = round(float(day_mean[d]), 1)
     daily.append(item)
-    print(f"  {item['date']}  예보 {item['pm25']:5.1f}  (보정 전 {raw[k]:5.1f})"
+    print(f"  {item['date']}  예보 {item['pm25']:5.1f}  (LSTM {lstm_raw[k]:5.1f}, CAMS 2단계 {raw[k]:5.1f})"
           + (f"   실제 {item['actual']:5.1f}" if "actual" in item else ""))
 
 # ---------------------------------------------------------------
@@ -199,7 +245,16 @@ accuracy = None
 if Path(args.metrics).exists():
     m = json.load(open(args.metrics, encoding="utf-8"))
     sim = Path("results/week_bias_sim.json")
-    if "rows_2024" in m and sim.exists():
+    page = Path("results/page_accuracy.json")
+    if STACK is not None and page.exists():
+        s_ = json.load(open(page, encoding="utf-8"))
+        accuracy = {
+            "test_period": s_["period"], "test_samples": s_["base_days"],
+            "rows": [{"name": k, "mae": v, "me": i == 0} for i, (k, v) in enumerate(s_["rows"].items())],
+            "note": s_["note"],
+            "data_period": f'{m["train_period"].split(" ~ ")[0]} ~ {m["test_period"].split(" ~ ")[1]}',
+        }
+    elif "rows_2024" in m and sim.exists():
         s = json.load(open(sim, encoding="utf-8"))
         accuracy = {
             "test_period": s["period"], "test_samples": s["base_days"],
@@ -227,6 +282,7 @@ out = {
     "generated_at": pd.Timestamp.now(tz="Asia/Seoul").strftime("%Y-%m-%d %H:%M"),
     "daily": daily,
     "bias_correction": [round(float(b), 2) for b in bias],
+    "cams_used": cams_used,
     "accuracy": accuracy,
 }
 Path(args.out).parent.mkdir(parents=True, exist_ok=True)

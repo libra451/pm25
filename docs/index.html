@@ -282,7 +282,9 @@ function render() {
           <dd>LSTM. 지난 7일(168시간) 동안의 모현동 PM2.5, PM10, O₃, NO₂, 시간대, 요일과
           주변 측정소 5곳(백령도, 군산 신풍동, 부안읍, 김제 요촌동, 전주 팔복동)의 PM2.5,
           그리고 앞으로 7일의 날씨 예보(바람, 비, 습도, 기온, 기압, 구름)를 보고 7일의 하루 평균을 한 번에 냅니다.
-          매일 지난 4주 동안의 예보 오차를 계산해, 꾸준히 높거나 낮게 나온 만큼 빼서 보정합니다.</dd>
+          여기에 유럽 CAMS 대기질 예보(국외에서 넘어오는 오염까지 계산한 PM2.5 예보)를 더해 최종값을 내고,
+          매일 지난 4주 동안의 예보 오차를 계산해 꾸준히 높거나 낮게 나온 만큼 빼서 보정합니다.
+          CAMS 예보는 5일 뒤까지라 6~7일 뒤는 CAMS 없이 냅니다.</dd>
           <dt>한계</dt>
           <dd>날씨 예보가 틀리면 미세먼지 예보도 같이 틀립니다. 며칠 뒤로 갈수록 날씨 예보가 부정확해져서 오차가 커집니다.
           모현동 측정소 한 곳을 기준으로 한 예보입니다.
@@ -292,7 +294,7 @@ function render() {
     </div>`;
 
   document.getElementById("foot").textContent =
-    `생성 ${DATA.generated_at} · 자료 출처: 한국환경공단 에어코리아, 날씨 Open-Meteo (CC BY 4.0)`;
+    `생성 ${DATA.generated_at} · 자료 출처: 한국환경공단 에어코리아, 날씨 Open-Meteo (CC BY 4.0), 대기질 예보 Copernicus Atmosphere Monitoring Service (CAMS)`;
   document.querySelectorAll(".day").forEach(el =>
     el.addEventListener("click", () => { sel = +el.dataset.i; render(); }));
 }

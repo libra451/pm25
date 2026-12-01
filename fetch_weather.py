@@ -77,7 +77,7 @@ print(f"  저장: {OUT / 'weather_archive.csv'}  {len(arch):,}행  빈 값 {arch
 print("\n[2] 그때 실제로 나왔던 예보 (2024-01 ~)")
 pvars = [f"{v}_previous_day{k}" for v in VARS for k in range(1, 8)]
 parts = []
-for s, e in chunks(date(2024, 1, 1), date.today(), 92):
+for s, e in chunks(date(2024, 1, 1), date.today() + timedelta(days=8), 92):   # 앞으로 8일까지: 최근 기준일 다시 내 보기용
     j = get("https://previous-runs-api.open-meteo.com/v1/forecast",
             {**COMMON, "start_date": s, "end_date": e, "hourly": ",".join(pvars)}, f"예보 {s}~{e}")
     if j is None:

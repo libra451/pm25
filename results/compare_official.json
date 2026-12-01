@@ -1,0 +1,26 @@
+[
+  {
+    "lead": 1,
+    "days": 28,
+    "period": "2026-11-03 ~ 2026-12-01",
+    "acc_official": 0.8214285714285714,
+    "acc_ours": 0.7857142857142857,
+    "bad_days": 1,
+    "bad_hit_official": 1,
+    "bad_hit_ours": 0,
+    "bad_said_official": 1,
+    "bad_said_ours": 0
+  },
+  {
+    "lead": 2,
+    "days": 27,
+    "period": "2026-11-04 ~ 2026-12-01",
+    "acc_official": 0.7777777777777778,
+    "acc_ours": 0.6296296296296297,
+    "bad_days": 1,
+    "bad_hit_official": 0,
+    "bad_hit_ours": 0,
+    "bad_said_official": 0,
+    "bad_said_ours": 1
+  }
+]
