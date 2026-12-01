@@ -4,7 +4,7 @@ name: 주간 예보 갱신
 
 on:
   schedule:
-    - cron: "20 21 * * *"      # 매일 21:20 UTC = 한국 시각 06:20
+    - cron: "30 */3 * * *"
   workflow_dispatch:            # Actions 탭에서 손으로 돌릴 수도 있다
 
 permissions:
