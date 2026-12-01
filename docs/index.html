@@ -194,7 +194,12 @@ function render() {
            : `${DATA.station} 측정소 · 예보 발표 ${DATA.generated_at}`;
 
   let notice = "";
+  const gen = new Date(DATA.generated_at.replace(" ", "T"));
+  const staleHours = (Date.now() - gen.getTime()) / 3600000;
   if (DATA.is_sample) notice = `<div class="notice">예시 데이터로 채운 화면입니다. 실제 예보가 아닙니다.</div>`;
+  else if (!isPast && (DATA.hidden > 0 || staleHours > 12)) notice = `<div class="notice">
+      ${gen.getMonth() + 1}월 ${gen.getDate()}일 ${gen.getHours()}시에 만든 예보입니다.${DATA.hidden > 0 ? ` 이미 지난 ${DATA.hidden}일은 숨겼습니다.` : ""}
+      새 예보는 자동으로 갱신됩니다.</div>`;
   else if (isPast) notice = `<div class="notice">지난 기간(${DATA.base_date}까지의 측정자료)으로 돌려 본 예보입니다. 실제로 측정된 하루 평균을 함께 표시했습니다.</div>`;
 
   let accHtml = `<p class="note">아직 실제 데이터로 낸 정확도 결과가 없습니다.</p>`;
@@ -300,8 +305,11 @@ fetch("forecast.json?t=" + Date.now())
   .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
   .then(j => {
     DATA = j;
-    const i = DATA.daily.findIndex(x => parseDate(x.date) >= today0());
-    sel = i >= 0 ? i : 0;
+    // 지난 날짜는 숨기고 오늘부터 보여준다 (남는 날이 없으면 지난 기간 시연으로 보고 그대로 둔다)
+    const upcoming = DATA.daily.filter(x => parseDate(x.date) >= today0());
+    DATA.hidden = DATA.daily.length - upcoming.length;
+    if (upcoming.length > 0 && !DATA.is_sample) DATA.daily = upcoming;
+    sel = 0;
     render();
   })
   .catch(e => {
