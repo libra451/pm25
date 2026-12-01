@@ -1,0 +1,97 @@
+# validate_recent.py
+# 모델이 한 번도 보지 않은 최근 3개월(실시간 자료)로 예보가 얼마나 맞는지 확인한다.
+#
+#   python validate_recent.py
+#   → results/recent_validation.json, results/recent_validation.csv
+#
+# 방법: 최근 3개월 안에서 기준일을 하루씩 옮겨 가며, 그날까지 7일로 다음 7일을 예보하고
+#       실제 하루 평균과 비교한다. 비교용 단순 방법 2개도 같이 계산한다.
+# 주의: 실시간 자료는 아직 확정 전이라 나중에 값이 조금 바뀔 수 있다.
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+
+from airkorea_api import fetch_all
+
+MODEL = "results/week_model_near.pt"
+
+
+class WeekLSTM(nn.Module):
+    def __init__(self, n_feat, hidden, lead):
+        super().__init__()
+        self.lstm = nn.LSTM(n_feat, hidden, batch_first=True)
+        self.drop = nn.Dropout(0.2)
+        self.fc = nn.Linear(hidden, lead)
+
+    def forward(self, x):
+        out, _ = self.lstm(x)
+        return self.fc(self.drop(out[:, -1, :]))
+
+
+def evaluate(df, ck):
+    feats, lead, din = ck["features"], ck["lead"], ck["days_in"]
+    mu, sd = np.array(ck["mu"], np.float32), np.array(ck["sd"], np.float32)
+    model = WeekLSTM(len(feats), ck["hidden"], lead)
+    model.load_state_dict(ck["state"])
+    model.eval()
+
+    df = df.reset_index()
+    df["day"] = (df["time"] - pd.Timedelta(hours=1)).dt.normalize()
+    df = df[df.groupby("day")["time"].transform("size") == 24]
+    days = sorted(df["day"].unique())
+    real = df["pm25"].where(df["pm25_missing"] == 0)
+    dmean = real.groupby(df["day"]).mean()
+    dcnt = (df["pm25_missing"] == 0).groupby(df["day"]).sum()
+    din_mean = df.groupby("day")["pm25"].mean()
+
+    recs = []
+    for i in range(din - 1, len(days) - lead):
+        b = days[i]
+        need = pd.date_range(b - pd.Timedelta(days=din - 1), b, freq="D")
+        tgt = pd.date_range(b + pd.Timedelta(days=1), b + pd.Timedelta(days=lead), freq="D")
+        if not all(d in din_mean.index for d in need) or not all(d in din_mean.index for d in tgt):
+            continue
+        win = df[df["day"].isin(need)].sort_values("time")
+        x = (win[feats].values.astype(np.float32) - mu) / sd
+        with torch.no_grad():
+            p = model(torch.tensor(x[None])).numpy()[0] * sd[0] + mu[0]
+        a = float(din_mean[b])
+        c = float(din_mean[need].mean())
+        for k, t in enumerate(tgt):
+            if dcnt[t] >= 18:
+                recs.append({"base_day": b.date(), "lead": k + 1, "target_day": t.date(),
+                             "actual": round(float(dmean[t]), 1), "lstm": round(float(p[k]), 1),
+                             "base_A": round(a, 1), "base_C": round(c, 1)})
+    return pd.DataFrame(recs)
+
+
+if __name__ == "__main__":
+    df, _ = fetch_all("3MONTH")
+    ck = torch.load(MODEL, map_location="cpu")
+    r = evaluate(df, ck)
+    if r.empty:
+        raise SystemExit("평가할 기준일이 없습니다. 받은 자료 기간을 확인하세요.")
+    names = {"lstm": "LSTM", "base_A": "오늘 평균 유지", "base_C": "최근 7일 평균 유지"}
+    table = {names[c]: [round(float((r[r.lead == k][c] - r[r.lead == k]["actual"]).abs().mean()), 2)
+                        for k in range(1, 8)] for c in names}
+    bias = [round(float((r[r.lead == k]["lstm"] - r[r.lead == k]["actual"]).mean()), 2) for k in range(1, 8)]
+    period = f"{r['target_day'].min()} ~ {r['target_day'].max()}"
+    n_base = r["base_day"].nunique()
+
+    print(f"\n최근 자료 검증: 맞힌 날짜 {period}, 기준일 {n_base}개, MAE (㎍/㎥)")
+    print(" " * 22 + "".join(f"{k}일뒤 " for k in range(1, 8)) + " 평균")
+    for k, v in table.items():
+        print(f"{k:20s}" + "".join(f"{x:5.1f} " for x in v) + f"{np.mean(v):5.1f}")
+    print("LSTM 치우침(예측-실제): " + " ".join(f"{x:+.1f}" for x in bias))
+
+    Path("results").mkdir(exist_ok=True)
+    r.to_csv("results/recent_validation.csv", index=False, encoding="utf-8-sig")
+    json.dump({"period": period, "base_days": n_base, "lead_mae": table, "lstm_bias": bias,
+               "note": "실시간(확정 전) 자료 기준"},
+              open("results/recent_validation.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print("저장: results/recent_validation.json, results/recent_validation.csv")

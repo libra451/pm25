@@ -1,0 +1,58 @@
+{
+  "station": "모현동",
+  "config": "기상",
+  "tag": "wx",
+  "data_start": "2024-01-01 01:00:00",
+  "data_end": "2025-01-01 00:00:00",
+  "total_hours": 8784,
+  "train_hours": 6148,
+  "val_hours": 1318,
+  "test_hours": 1318,
+  "train_samples": 6077,
+  "test_samples_evaluated": 1289,
+  "horizon": 24,
+  "naive_name": "24시간 전 값 그대로",
+  "seq_len": 48,
+  "features": [
+    "pm25",
+    "pm10",
+    "o3",
+    "no2",
+    "hour",
+    "dow",
+    "temp",
+    "wind",
+    "humid",
+    "pres",
+    "cloud",
+    "rain",
+    "vis",
+    "wind_sin",
+    "wind_cos"
+  ],
+  "epochs": 60,
+  "seed": 42,
+  "hidden": 64,
+  "best_val_mae": 6.552,
+  "persistence_mae": 9.67,
+  "persistence_rmse": 12.532,
+  "train_mean": 19.2,
+  "meanbase_mae": 8.902,
+  "meanbase_rmse": 11.446,
+  "lstm_mae": 8.143,
+  "lstm_rmse": 10.402,
+  "grade_stats": {
+    "기준선 A 24시간 전 값 그대로": {
+      "grade_acc": 51.2,
+      "bad_recall": 22.5
+    },
+    "기준선 B 항상 학습 평균": {
+      "grade_acc": 53.8,
+      "bad_recall": 0.0
+    },
+    "LSTM": {
+      "grade_acc": 54.6,
+      "bad_recall": 0.0
+    }
+  }
+}

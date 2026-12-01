@@ -1,0 +1,7 @@
+# 원본 엑셀은 400MB라 GitHub에 못 올린다 (파일당 100MB 제한)
+*.xlsx
+logs/
+data/raw/parts/
+data/raw/
+__pycache__/
+.ipynb_checkpoints/
