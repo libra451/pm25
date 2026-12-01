@@ -159,3 +159,25 @@ def fetch_weather_forecast():
             print(f"  날씨 예보 접속 실패 ({e}), 다시 시도 {attempt + 1}/3")
         time.sleep(3)
     sys.exit("날씨 예보를 받지 못했습니다.")
+
+
+def fetch_weather_prevruns(past_days=45):
+    """지난 며칠 동안 '그때 1~7일 전에 나왔던' 날씨 예보 (최근 오차 보정용)"""
+    hourly = [f"{v}_previous_day{k}" for v in WX_VARS for k in range(1, 8)]
+    params = {"latitude": WX_LAT, "longitude": WX_LON, "timezone": "Asia/Seoul",
+              "wind_speed_unit": "ms", "hourly": ",".join(hourly),
+              "past_days": past_days, "forecast_days": 1}
+    for attempt in range(3):
+        try:
+            r = requests.get("https://previous-runs-api.open-meteo.com/v1/forecast", params=params, timeout=90)
+            j = r.json()
+            if r.status_code == 200 and not j.get("error"):
+                df = pd.DataFrame(j["hourly"])
+                print(f"[받기] 지난 날씨 예보 {df['time'].min()} ~ {df['time'].max()}")
+                return df
+            print(f"  지난 날씨 예보: {j.get('reason', r.text[:200])}")
+        except Exception as e:
+            print(f"  지난 날씨 예보 접속 실패 ({e}), 다시 시도 {attempt + 1}/3")
+        time.sleep(3)
+    print("  ! 지난 날씨 예보를 받지 못해 최근 오차 보정 없이 예보합니다")
+    return None

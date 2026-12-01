@@ -107,18 +107,29 @@ if __name__ == "__main__":
     r = evaluate(df, ck)
     if r.empty:
         raise SystemExit("평가할 기준일이 없습니다. 받은 자료 기간을 확인하세요.")
-    names = {"lstm": "LSTM", "base_A": "오늘 평균 유지", "base_C": "최근 7일 평균 유지"}
+    # 최근 28일 오차 보정 (예보하는 날 이미 결과를 아는 예보들의 평균 오차를 며칠 뒤별로 뺀다)
+    r["target_day"] = pd.to_datetime(r["target_day"])
+    r["base_day"] = pd.to_datetime(r["base_day"])
+    r["err"] = r["lstm"] - r["actual"]
+    fix = []
+    for row in r.itertuples():
+        issue = row.base_day + pd.Timedelta(days=1)
+        past = r[(r.lead == row.lead) & (r.target_day < issue) & (r.target_day >= issue - pd.Timedelta(days=28))]
+        fix.append(max(row.lstm - (past.err.mean() if len(past) >= 5 else 0), 0))
+    r["lstm_fix"] = np.round(fix, 1)
+    names = {"lstm_fix": "LSTM (최근 오차 보정, 페이지)", "lstm": "LSTM (보정 전)",
+             "base_A": "오늘 평균 유지", "base_C": "최근 7일 평균 유지"}
     table = {names[c]: [round(float((r[r.lead == k][c] - r[r.lead == k]["actual"]).abs().mean()), 2)
                         for k in range(1, 8)] for c in names}
-    bias = [round(float((r[r.lead == k]["lstm"] - r[r.lead == k]["actual"]).mean()), 2) for k in range(1, 8)]
-    period = f"{r['target_day'].min()} ~ {r['target_day'].max()}"
+    bias = [round(float((r[r.lead == k]["lstm_fix"] - r[r.lead == k]["actual"]).mean()), 2) for k in range(1, 8)]
+    period = f"{r['target_day'].min().date()} ~ {r['target_day'].max().date()}"
     n_base = r["base_day"].nunique()
 
     print(f"\n최근 자료 검증: 맞힌 날짜 {period}, 기준일 {n_base}개, MAE (㎍/㎥)")
-    print(" " * 22 + "".join(f"{k}일뒤 " for k in range(1, 8)) + " 평균")
+    print(" " * 30 + "".join(f"{k}일뒤 " for k in range(1, 8)) + " 평균")
     for k, v in table.items():
-        print(f"{k:20s}" + "".join(f"{x:5.1f} " for x in v) + f"{np.mean(v):5.1f}")
-    print("LSTM 치우침(예측-실제): " + " ".join(f"{x:+.1f}" for x in bias))
+        print(f"{k:28s}" + "".join(f"{x:5.1f} " for x in v) + f"{np.mean(v):5.1f}")
+    print("보정 후 치우침(예측-실제): " + " ".join(f"{x:+.1f}" for x in bias))
 
     Path("results").mkdir(exist_ok=True)
     r.to_csv("results/recent_validation.csv", index=False, encoding="utf-8-sig")

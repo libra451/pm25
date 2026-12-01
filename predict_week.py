@@ -1,13 +1,15 @@
 # predict_week.py
 # 학습된 주간 모델로 7일 예보를 내고, 웹페이지가 읽는 docs/forecast.json 을 만든다.
 #
-#   python predict_week.py data/processed/모현동_10y_clean.csv --base 2024-12-24
-#       → 2024-12-24까지 자료로 12-25 ~ 12-31 예보 (실제값도 같이 저장돼 비교 가능)
-#   python predict_week.py data/processed/모현동_recent_clean.csv
-#       → 자료의 마지막 날을 기준으로 앞으로 7일 예보 (update_forecast.py가 부른다)
+#   python predict_week.py <시간별 csv> --weather <날씨 예보 csv> [--prevruns <지난 날씨 예보 csv>]
+#       update_forecast.py 가 부른다. 기준일은 한국 시각 어제 → 예보는 오늘부터 7일.
+#   python predict_week.py data/processed/모현동_near_clean.csv --base 2024-12-24 --weather data/raw/weather_archive.csv
+#       지난 기간으로 시연 (실제값도 같이 저장)
 #
-#   python predict_week.py <csv> --weather data/raw/weather_forecast.csv
-#       → 날씨 모델(train_week_wx.py)일 때는 앞으로 7일 날씨 예보가 필요하다
+# 최근 오차 보정 (--prevruns 를 주면):
+#   예보하는 날 이미 결과를 아는 지난 28일에 대해, 같은 모델로 그때 예보를 다시 내 보고
+#   (날씨는 그때 나온 k일 전 예보) 며칠 뒤별 평균 오차를 구해 오늘 예보에서 뺀다.
+#   과거 결과만 쓰므로 미래 정보가 들어가지 않는다.
 #
 # 필요한 것: results/week_model_wxn.pt, results/week_metrics_wxn.json (train_week_wx.py --noise)
 
@@ -20,14 +22,18 @@ import pandas as pd
 import torch
 import torch.nn as nn
 
+BIAS_DAYS = 28        # 최근 오차를 볼 기간
+BIAS_MIN = 5          # 며칠 뒤별로 이만큼은 있어야 보정
+
 ap = argparse.ArgumentParser()
-ap.add_argument("csv", help="prepare.py 형식의 시간별 csv")
+ap.add_argument("csv", help="시간별 csv (pm25, pm10, o3, no2, pm25_missing, 주변 측정소 열)")
 ap.add_argument("--base", default=None,
                 help="기준일 YYYY-MM-DD (기본: 한국 시각으로 어제 → 예보는 오늘부터 7일)")
 ap.add_argument("--today", default=None, help="시험용: 오늘 날짜를 이 값으로 본다")
 ap.add_argument("--model", default="results/week_model_wxn.pt")
 ap.add_argument("--metrics", default="results/week_metrics_wxn.json")
-ap.add_argument("--weather", default=None, help="날씨 시간별 csv (예보 또는 과거 실제). 날씨 모델일 때 필요")
+ap.add_argument("--weather", default=None, help="앞으로 7일 날씨 시간별 csv. 날씨 모델일 때 필요")
+ap.add_argument("--prevruns", default=None, help="지난 날씨 예보(previous runs) csv. 주면 최근 오차 보정")
 ap.add_argument("--station", default="모현동")
 ap.add_argument("--out", default="docs/forecast.json")
 args = ap.parse_args()
@@ -64,6 +70,7 @@ class WeekLSTMWx(nn.Module):
 
 USE_WX = bool(ck.get("weather"))
 if USE_WX:
+    from weather_feat import daily_weather, prevruns_daily
     w_mu, w_sd = np.array(ck["w_mu"], np.float32), np.array(ck["w_sd"], np.float32)
     model = WeekLSTMWx(len(FEATURES), ck["hidden"], LEAD * len(w_mu), LEAD)
 else:
@@ -72,9 +79,14 @@ model.load_state_dict(ck["state"])
 model.eval()
 
 # ---------------------------------------------------------------
-# 입력 7일 고르기
+# 자료
 # ---------------------------------------------------------------
 df = pd.read_csv(args.csv, encoding="utf-8-sig", parse_dates=["time"])
+hourly = df.set_index("time").sort_index()
+df["day"] = (df["time"] - pd.Timedelta(hours=1)).dt.normalize()
+real = df["pm25"].where(df["pm25_missing"] == 0)
+day_mean = real.groupby(df["day"]).mean()
+day_cnt = (df["pm25_missing"] == 0).groupby(df["day"]).sum()
 
 if args.base:
     base = pd.Timestamp(args.base)
@@ -83,97 +95,125 @@ else:
              else pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None).normalize())
     base = today - pd.Timedelta(days=1)
 
-# 입력 7일 = 기준일 6일 전 01시 ~ 기준일 24시(다음날 00시).
-# 아직 안 올라온 시각(예: 자정 직후의 마지막 몇 시간)은 직전 값으로 채우고 결측으로 표시한다.
-hours = pd.date_range(base - pd.Timedelta(days=DAYS_IN - 1) + pd.Timedelta(hours=1),
-                      base + pd.Timedelta(days=1), freq="h")
-win = df.set_index("time").sort_index()
-have = win.index.intersection(hours)
-if len(have) < len(hours) * 0.8:
-    raise SystemExit(f"기준일 {base.date()} 앞 7일 자료가 너무 적습니다 ({len(have)}/{len(hours)}시간). "
-                     "자료를 다시 받아 주세요.")
-added = len(hours) - len(have)
-win = win.reindex(win.index.union(hours)).sort_index().ffill().loc[hours]
-win.loc[~win.index.isin(have), "pm25_missing"] = 1
-win["hour"] = win.index.hour
-win["dow"] = win.index.dayofweek
-win = win.reset_index().rename(columns={"index": "time"})
+
+def input_window(b, strict=False):
+    """기준일 b 앞 7일(168시간) 입력. 아직 없는 시각은 직전 값으로 채운다.
+    strict 이면 하나라도 없을 때 None (오차 보정용 과거 예보는 온전한 자료로만)."""
+    hours = pd.date_range(b - pd.Timedelta(days=DAYS_IN - 1) + pd.Timedelta(hours=1),
+                          b + pd.Timedelta(days=1), freq="h")
+    have = hourly.index.intersection(hours)
+    if strict and len(have) < len(hours):
+        return None, 0
+    if len(have) < len(hours) * 0.8:
+        return None, len(hours) - len(have)
+    w = hourly.reindex(hourly.index.union(hours)).sort_index().ffill().loc[hours].copy()
+    w["hour"] = w.index.hour
+    w["dow"] = w.index.dayofweek
+    return ((w[FEATURES].values.astype(np.float32) - mu) / sd), len(hours) - len(have)
+
+
+def run(x, f=None):
+    with torch.no_grad():
+        if USE_WX:
+            p = model(torch.tensor(x[None]), torch.tensor(f.reshape(1, -1)))
+        else:
+            p = model(torch.tensor(x[None]))
+    return p.numpy()[0] * sd[0] + mu[0]
+
+
+def norm_wx(rows):
+    return np.nan_to_num((rows - w_mu) / w_sd).astype(np.float32)
+
+
+# ---------------------------------------------------------------
+# 오늘 예보
+# ---------------------------------------------------------------
+x, added = input_window(base)
+if x is None:
+    raise SystemExit(f"기준일 {base.date()} 앞 7일 자료가 너무 적습니다. 자료를 다시 받아 주세요.")
 if added:
     print(f"아직 없는 {added}시간은 직전 값으로 채웠습니다")
-df["day"] = (df["time"] - pd.Timedelta(hours=1)).dt.normalize()
-need = pd.date_range(base - pd.Timedelta(days=DAYS_IN - 1), base, freq="D")
-x = (win[FEATURES].values.astype(np.float32) - mu) / sd
-with torch.no_grad():
-    if USE_WX:
-        from weather_feat import daily_weather
-        if not args.weather:
-            raise SystemExit("날씨 모델입니다. --weather 로 앞으로 7일 날씨 예보 csv를 주세요.")
-        wd = daily_weather(pd.read_csv(args.weather, encoding="utf-8-sig"))
-        tgt = pd.date_range(base + pd.Timedelta(days=1), periods=LEAD, freq="D")
-        f = wd.reindex(tgt)
-        if f.isna().any().any():
-            miss = [d.date() for d in tgt[f.isna().any(axis=1).values]]
-            print(f"  ! 날씨 예보가 없는 날 {miss}: 평년 수준(학습 평균)으로 대신합니다")
-        f = ((f.values - w_mu) / w_sd)
-        f = np.nan_to_num(f).astype(np.float32).reshape(1, -1)
-        print("날씨 예보 (하루 평균 풍속 m/s, 강수 mm): "
-              + ", ".join(f"{d.month}/{d.day} {wd.at[d, 'wind']:.1f}/{wd.at[d, 'rain']:.0f}"
-                          for d in tgt if d in wd.index))
-        pred = model(torch.tensor(x[None]), torch.tensor(f)).numpy()[0] * sd[0] + mu[0]
-    else:
-        pred = model(torch.tensor(x[None])).numpy()[0] * sd[0] + mu[0]
-pred = np.clip(pred, 0, None)
 
-recent_real = win["pm25"].where(win["pm25_missing"] == 0)
-print(f"입력: {need[0].date()} ~ {base.date()}  (그 7일 실제 평균 {recent_real.mean():.1f} ㎍/㎥)")
+tgt = pd.date_range(base + pd.Timedelta(days=1), periods=LEAD, freq="D")
+f = None
+if USE_WX:
+    if not args.weather:
+        raise SystemExit("날씨 모델입니다. --weather 로 앞으로 7일 날씨 예보 csv를 주세요.")
+    wd = daily_weather(pd.read_csv(args.weather, encoding="utf-8-sig"))
+    fr = wd.reindex(tgt)
+    if fr.isna().any().any():
+        print(f"  ! 날씨 예보가 없는 날 {[d.date() for d in tgt[fr.isna().any(axis=1).values]]}: 학습 평균으로 대신")
+    f = norm_wx(fr.values)
+    print("날씨 예보 (하루 평균 풍속 m/s / 강수 mm): "
+          + ", ".join(f"{d.month}/{d.day} {wd.at[d, 'wind']:.1f}/{wd.at[d, 'rain']:.0f}" for d in tgt if d in wd.index))
+raw = run(x, f)
 
-# 예보 날짜에 실제 측정이 있으면 같이 넣는다 (지난 기간으로 시연할 때 비교용)
-real = df["pm25"].where(df["pm25_missing"] == 0)
-day_mean = real.groupby(df["day"]).mean()
-day_cnt = (df["pm25_missing"] == 0).groupby(df["day"]).sum()
+# ---------------------------------------------------------------
+# 최근 오차 보정
+# ---------------------------------------------------------------
+bias = np.zeros(LEAD)
+bias_n = [0] * LEAD
+if args.prevruns and USE_WX:
+    P = prevruns_daily(pd.read_csv(args.prevruns, encoding="utf-8-sig"))
+    issue = base + pd.Timedelta(days=1)
+    errs = [[] for _ in range(LEAD)]
+    for pb in pd.date_range(issue - pd.Timedelta(days=BIAS_DAYS + LEAD + 1), base - pd.Timedelta(days=1), freq="D"):
+        xp, _ = input_window(pb, strict=True)
+        if xp is None:
+            continue
+        ts = pd.date_range(pb + pd.Timedelta(days=1), periods=LEAD, freq="D")
+        fp = np.stack([P[k + 1].reindex([t]).values[0] for k, t in enumerate(ts)])
+        if np.isnan(fp).any():
+            continue
+        pp = run(xp, norm_wx(fp))
+        for k, t in enumerate(ts):
+            if issue - pd.Timedelta(days=BIAS_DAYS) <= t < issue and day_cnt.get(t, 0) >= 18:
+                errs[k].append(pp[k] - day_mean[t])
+    for k in range(LEAD):
+        bias_n[k] = len(errs[k])
+        if len(errs[k]) >= BIAS_MIN:
+            bias[k] = float(np.mean(errs[k]))
+    print("최근 오차 보정 (지난 %d일, 예측-실제 평균): " % BIAS_DAYS
+          + " ".join(f"{k + 1}일 {b:+.1f}({n})" for k, (b, n) in enumerate(zip(bias, bias_n))))
+elif args.prevruns:
+    print("  ! 날씨 모델이 아니라 최근 오차 보정을 건너뜁니다")
+
+pred = np.clip(raw - bias, 0, None)
+
+recent_real = real[df["day"].isin(pd.date_range(base - pd.Timedelta(days=DAYS_IN - 1), base))]
+print(f"입력: {(base - pd.Timedelta(days=DAYS_IN - 1)).date()} ~ {base.date()}  (그 7일 실제 평균 {recent_real.mean():.1f} ㎍/㎥)")
 
 daily = []
-for k in range(LEAD):
-    d = base + pd.Timedelta(days=k + 1)
+for k, d in enumerate(tgt):
     item = {"date": d.strftime("%Y-%m-%d"), "pm25": round(float(pred[k]), 1)}
     if d in day_cnt.index and day_cnt[d] >= 18:
         item["actual"] = round(float(day_mean[d]), 1)
     daily.append(item)
-    print(f"  {item['date']}  예보 {item['pm25']:5.1f}"
+    print(f"  {item['date']}  예보 {item['pm25']:5.1f}  (보정 전 {raw[k]:5.1f})"
           + (f"   실제 {item['actual']:5.1f}" if "actual" in item else ""))
 
 # ---------------------------------------------------------------
-# 정확도 (train_week.py 의 테스트 결과를 그대로 옮긴다)
+# 정확도 표
 # ---------------------------------------------------------------
 accuracy = None
 if Path(args.metrics).exists():
     m = json.load(open(args.metrics, encoding="utf-8"))
-    if "rows_2024" in m:            # 날씨 모델: 그때 실제로 나온 날씨 예보로 잰 결과
-        cmp_path = Path("results/week_compare_wx.json")
-        rows = (json.load(open(cmp_path, encoding="utf-8"))["rows_2024_mean"]
-                if cmp_path.exists() else m["rows_2024"])
-        label = {"+ 날씨: 그때 나온 예보 (현실)": "LSTM + 날씨 예보 (이 페이지)",
-                 "주변 측정소 모델(날씨 없음)": "LSTM, 날씨 없이",
-                 "최근 7일 평균 유지": "최근 7일 평균 유지"}
+    sim = Path("results/week_bias_sim.json")
+    if "rows_2024" in m and sim.exists():
+        s = json.load(open(sim, encoding="utf-8"))
         accuracy = {
-            "test_period": "2024-01-20 ~ 2024-12-31",
-            "test_samples": m.get("n_2024"),
-            "rows": [{"name": label[k], "mae": rows[k], "me": k.startswith("+ 날씨: 그때")}
-                     for k in label if k in rows],
-            "note": "그때 실제로 나왔던 날씨 예보를 넣어 잰 오차" + (" (씨드 4개 평균)" if cmp_path.exists() else ""),
+            "test_period": s["period"], "test_samples": s["base_days"],
+            "rows": [{"name": k, "mae": v, "me": i == 0} for i, (k, v) in enumerate(s["rows"].items())],
+            "note": "그때 실제로 나왔던 날씨 예보를 넣어 잰 오차",
             "data_period": f'{m["train_period"].split(" ~ ")[0]} ~ {m["test_period"].split(" ~ ")[1]}',
-            "train_samples": m["samples"]["train"],
         }
-    else:
+    elif "lead_mae" in m:
         accuracy = {
-            "test_period": m["test_period"],
-            "test_samples": m["samples"]["test"],
+            "test_period": m["test_period"], "test_samples": m["samples"]["test"],
             "rows": [{"name": k, "mae": v, "me": k == "LSTM"} for k, v in m["lead_mae"].items()],
             "data_period": f'{m["train_period"].split(" ~ ")[0]} ~ {m["test_period"].split(" ~ ")[1]}',
-            "train_samples": m["samples"]["train"],
         }
 
-# 가장 최근 실제 측정값 (화면 위쪽 "지금" 표시용)
 last = df[df["pm25_missing"] == 0].sort_values("time").iloc[-1]
 current = {"time": last["time"].strftime("%Y-%m-%d %H:%M"), "pm25": round(float(last["pm25"]), 1),
            "pm10": round(float(last["pm10"]), 1)}
@@ -186,9 +226,10 @@ out = {
     "base_date": base.strftime("%Y-%m-%d"),
     "generated_at": pd.Timestamp.now(tz="Asia/Seoul").strftime("%Y-%m-%d %H:%M"),
     "daily": daily,
+    "bias_correction": [round(float(b), 2) for b in bias],
     "accuracy": accuracy,
 }
 Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-with open(args.out, "w", encoding="utf-8") as f:
-    json.dump(out, f, ensure_ascii=False, indent=2)
+with open(args.out, "w", encoding="utf-8") as fo:
+    json.dump(out, fo, ensure_ascii=False, indent=2)
 print(f"저장: {args.out}")
