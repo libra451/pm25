@@ -183,7 +183,9 @@ def fetch_weather_prevruns(past_days=45):
     return None
 
 
-CAMS_POINTS = {"iksan": (35.956, 126.957), "yellowsea": (36.5, 124.5)}
+CAMS_POINTS = {"iksan": (35.956, 126.957), "yellowsea": (36.5, 124.5),
+               "baengnyeong": (37.9, 124.7), "qingdao": (36.1, 120.4),
+               "beijing": (39.9, 116.4), "shanghai": (31.2, 121.5)}
 
 
 def fetch_cams_forecast(past_days=45, forecast_days=7):

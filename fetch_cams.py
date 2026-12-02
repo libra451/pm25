@@ -2,9 +2,9 @@
 # CAMS 전 지구 대기질 예보(Open-Meteo, 키 필요 없음)를 받는다. 국외에서 넘어오는 오염까지 계산된 PM2.5 예보.
 #
 #   python fetch_cams.py
-#   → data/raw/cams.csv  (2022-08 ~ 앞으로 5일, 시간별, 지점 2곳)
+#   → data/raw/cams.csv  (2022-08 ~ 앞으로 5일, 시간별, 지점 6곳)
 #
-# 지점: 익산(모현동 부근), 서해 중부(국외 유입이 먼저 지나는 곳)
+# 지점: 익산(모현동 부근), 서해 중부, 백령도 앞바다, 칭다오, 베이징, 상하이 (국외 유입 경로)
 # 자료 출처: Copernicus Atmosphere Monitoring Service (CAMS), Open-Meteo 경유 (CC BY 4.0)
 # 주의: 지난 기간 값은 그때그때 나온 짧은 예보를 이어 붙인 것이라, 실제 3~5일 전 예보보다 정확하다.
 
@@ -16,7 +16,9 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-POINTS = {"iksan": (35.956, 126.957), "yellowsea": (36.5, 124.5)}
+POINTS = {"iksan": (35.956, 126.957), "yellowsea": (36.5, 124.5),
+          "baengnyeong": (37.9, 124.7), "qingdao": (36.1, 120.4),
+          "beijing": (39.9, 116.4), "shanghai": (31.2, 121.5)}
 VARS = ["pm2_5", "pm10", "dust", "aerosol_optical_depth"]
 URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 OUT = Path("data/raw")
