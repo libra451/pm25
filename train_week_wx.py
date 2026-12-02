@@ -37,6 +37,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--csv", default="data/processed/모현동_near_clean.csv")
 ap.add_argument("--start", default="2017-01-01")
 ap.add_argument("--seed", type=int, default=42)
+ap.add_argument("--target", default="pm25", choices=["pm25", "pm10"], help="맞힐 대상: pm25(초미세먼지) 또는 pm10(미세먼지)")
 ap.add_argument("--bad-weight", type=float, default=0.0,
                 help="나쁨(35 초과) 날의 오차에 곱할 추가 가중치 (예: 3 → 나쁨 날은 4배로 센다)")
 ap.add_argument("--cls", action="store_true", help="나쁨일 확률을 내는 분류 출력을 함께 학습")
@@ -60,9 +61,16 @@ df = df[df["day"].isin(full_days)].reset_index(drop=True)
 days = list(full_days)
 nd = len(days)
 hourly = df[FEATURES].values.astype(np.float32).reshape(nd, 24, len(FEATURES))
-real = df["pm25"].where(df["pm25_missing"] == 0)
+TGT = FEATURES.index(args.target)
+if args.target == "pm25":
+    miss = df["pm25_missing"]
+else:
+    # PM10은 원본(확정자료)에서 비어 있던 시각을 따로 표시한 파일을 쓴다 (prepare 단계에서 채운 값은 평가에서 뺀다)
+    m10 = pd.read_csv("data/processed/모현동_pm10_missing.csv", encoding="utf-8-sig", parse_dates=["time"])
+    miss = df["time"].map(m10.set_index("time")["pm10_missing"]).fillna(1).astype(int)
+real = df[args.target].where(miss == 0)
 day_mean = real.groupby(df["day"]).mean().values.astype(np.float32)
-day_real = (df["pm25_missing"] == 0).groupby(df["day"]).sum().values
+day_real = (miss == 0).groupby(df["day"]).sum().values
 day_ok = day_real >= MIN_HOURS
 day_filled = 1 - day_real / 24
 
@@ -73,7 +81,7 @@ mu = hourly[:d_train].reshape(-1, len(FEATURES)).mean(axis=0)
 sd = hourly[:d_train].reshape(-1, len(FEATURES)).std(axis=0)
 sd[sd == 0] = 1.0
 scaled = (hourly - mu) / sd
-y_mu, y_sd = float(mu[0]), float(sd[0])
+y_mu, y_sd = float(mu[TGT]), float(sd[TGT])
 
 # ---------------------------------------------------------------
 # 2) 날씨: 하루 단위로 묶고, 학습 구간 기준으로 정규화
@@ -151,7 +159,7 @@ print(f"[3] 샘플 수 - 학습 {len(Xtr)} / 검증 {len(Xva)} / 테스트 {len(
 # ---------------------------------------------------------------
 # 4) 모델: LSTM으로 지난 7일을 요약하고, 앞으로 7일 날씨를 이어 붙여 7일을 낸다
 # ---------------------------------------------------------------
-BAD = 35.5           # 나쁨 기준 (㎍/㎥, 반올림해서 36 이상)
+BAD = 35.5 if args.target == "pm25" else 80.5   # 나쁨 기준 (㎍/㎥): PM2.5 36 이상, PM10 81 이상
 
 
 class WeekLSTMWx(nn.Module):
@@ -274,17 +282,23 @@ def lead_mae(p, rows=None):
 
 
 # 주변 측정소 모델(날씨 없음)의 같은 기준일 예측
-near = pd.read_csv("results/week_test_predictions_near.csv", parse_dates=["base_day"])
-near_map = {(r.base_day, r.lead): r.lstm for r in near.itertuples()}
 base_days = [days[b] for b in Bte]
-pred_N = np.array([[near_map.get((d, k + 1), np.nan) for k in range(LEAD)] for d in base_days])
-base_C = np.repeat(np.array([hourly[b - 6:b + 1, :, 0].mean() for b in Bte])[:, None], LEAD, axis=1)
-has_N = ~np.isnan(pred_N).any(axis=1)
+if args.target == "pm25":
+    near = pd.read_csv("results/week_test_predictions_near.csv", parse_dates=["base_day"])
+    near_map = {(r.base_day, r.lead): r.lstm for r in near.itertuples()}
+    pred_N = np.array([[near_map.get((d, k + 1), np.nan) for k in range(LEAD)] for d in base_days])
+    has_N = ~np.isnan(pred_N).any(axis=1)
+else:                      # PM10은 날씨 없는 비교 모델이 없다
+    pred_N = np.full((len(Bte), LEAD), np.nan)
+    has_N = np.ones(len(Bte), bool)
+base_C = np.repeat(np.array([hourly[b - 6:b + 1, :, TGT].mean() for b in Bte])[:, None], LEAD, axis=1)
 
 res = {"rows_all": {}, "rows_2024": {}}
 print(f"\n[5-A] 테스트 전체 ({has_N.sum()}개 기준일, {days[d_val].date()}~) MAE")
 for name, p in [("주변 측정소 모델(날씨 없음)", pred_N), ("+ 날씨: 실제 날씨(완벽한 예보 가정)", pred_A),
                 ("최근 7일 평균 유지", base_C)]:
+    if np.isnan(p).all():
+        continue
     v = lead_mae(p, has_N)
     res["rows_all"][name] = [round(x, 2) for x in v]
     print(f"    {name:30s}" + "".join(f"{x:5.1f}" for x in v) + f"  평균 {np.mean(v):.2f}")
@@ -303,6 +317,8 @@ if P is not None:
     print(f"\n[5-B] 그때 나온 예보가 있는 기준일 ({ok.sum()}개, {first.date() if first is not None else '-'}~) MAE")
     for name, p in [("주변 측정소 모델(날씨 없음)", pred_N), ("+ 날씨: 그때 나온 예보 (현실)", pred_B),
                     ("+ 날씨: 실제 날씨 (상한)", pred_A), ("최근 7일 평균 유지", base_C)]:
+        if np.isnan(p).all():
+            continue
         v = lead_mae(p, ok)
         res["rows_2024"][name] = [round(x, 2) for x in v]
         print(f"    {name:30s}" + "".join(f"{x:5.1f}" for x in v) + f"  평균 {np.mean(v):.2f}")
@@ -328,11 +344,11 @@ if P is not None:
 # ---------------------------------------------------------------
 # 6) 저장
 # ---------------------------------------------------------------
-tag = (("n" if args.noise else "") + (f"_bw{args.bad_weight:g}" if args.bad_weight else "")
+tag = (("n" if args.noise else "") + ("" if args.target == "pm25" else "_pm10") + (f"_bw{args.bad_weight:g}" if args.bad_weight else "")
        + ("_cls" if args.cls else "") + ("" if args.seed == 42 else f"_s{args.seed}"))
 Path("results").mkdir(exist_ok=True)
 torch.save({"state": best_state, "mu": mu.tolist(), "sd": sd.tolist(), "features": FEATURES,
-            "hidden": HIDDEN, "lead": LEAD, "days_in": DAYS_IN, "weather": True,
+            "hidden": HIDDEN, "lead": LEAD, "days_in": DAYS_IN, "weather": True, "target": args.target,
             "cls": args.cls, "threshold": THR,
             "w_mu": w_mu.tolist(), "w_sd": w_sd.tolist(), "w_feats": DAY_FEATS},
            f"results/week_model_wx{tag}.pt")

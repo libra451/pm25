@@ -22,7 +22,8 @@ def load_cams_daily(path):
     c = pd.read_csv(path, encoding="utf-8-sig")
     c["day"] = pd.to_datetime(c["time"]).dt.normalize()
     cnt = c.dropna(subset=["pm2_5"]).groupby(["point", "day"]).size().unstack(0)
-    d = c.groupby(["point", "day"])[["pm2_5", "dust", "aerosol_optical_depth"]].mean().unstack(0)
+    vars_ = [v for v in ["pm2_5", "pm10", "dust", "aerosol_optical_depth"] if v in c]
+    d = c.groupby(["point", "day"])[vars_].mean().unstack(0)
     d.columns = [f"cams_{v}_{p}" for v, p in d.columns]
     full = (cnt.reindex(d.index).fillna(0) >= 18)
     for col in d.columns:                                     # 하루 18시간 미만이면 그 지점 그날은 비움
@@ -32,11 +33,11 @@ def load_cams_daily(path):
     return d
 
 
-def obs_features(hourly, b):
-    """기준일 b 의 관측 특징 (hourly: time 인덱스, pm25·pm25_baengnyeong 열). 학습 때와 같은 방식."""
+def obs_features(hourly, b, target="pm25"):
+    """기준일 b 의 관측 특징 (hourly: time 인덱스, 대상 열·pm25_baengnyeong 열). 학습 때와 같은 방식."""
     hrs = pd.date_range(b + pd.Timedelta(hours=1), b + pd.Timedelta(days=1), freq="h")
     w = hourly.reindex(hrs).ffill()
-    return {"obs_base": float(w["pm25"].mean()), "obs_last6": float(w["pm25"].iloc[-6:].mean()),
+    return {"obs_base": float(w[target].mean()), "obs_last6": float(w[target].iloc[-6:].mean()),
             "bn_base": float(w["pm25_baengnyeong"].mean()) if "pm25_baengnyeong" in w else np.nan,
             "bn_last6": float(w["pm25_baengnyeong"].iloc[-6:].mean()) if "pm25_baengnyeong" in w else np.nan}
 
@@ -44,6 +45,8 @@ def obs_features(hourly, b):
 class Stacker:
     def __init__(self, coef_path, cams_path, base):
         self.all = json.load(open(coef_path, encoding="utf-8"))
+        self.target = self.all.get("target", "pm25")
+        self.cams_main = "cams_pm2_5_iksan" if self.target == "pm25" else "cams_pm10_iksan"
         self.cams = load_cams_daily(cams_path)
         d5 = base + pd.Timedelta(days=5)
         has5 = "cams_pm2_5_iksan" in self.cams and not np.isnan(self.cams["cams_pm2_5_iksan"].get(d5, np.nan))
@@ -65,7 +68,7 @@ class Stacker:
             t = b + pd.Timedelta(days=k + 1)
             cday = b + pd.Timedelta(days=min(k + 1, self.max_lead))
             w = dict(zip(DAY_FEATS, wx[k])) if wx is not None else {}
-            row = {"base_pred": p[k], "cams_base": self._get("cams_pm2_5_iksan", b), **obs,
+            row = {"base_pred": p[k], "cams_base": self._get(self.cams_main, b), **obs,
                    "wx_wind": w.get("wind", np.nan), "wx_u": w.get("wind_u", np.nan), "wx_v": w.get("wind_v", np.nan),
                    "wx_rain": w.get("rain", np.nan), "wx_humid": w.get("humid", np.nan),
                    "doy_sin": np.sin(2 * np.pi * t.dayofyear / 365.25),

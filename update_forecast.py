@@ -46,4 +46,11 @@ if cams is not None:
 print(f"\n[실행] python {' '.join(cmd[1:])}")
 if subprocess.run(cmd, env=env).returncode != 0:
     sys.exit("predict_week.py 에서 멈췄습니다.")
-print("\n완료. docs/forecast.json 을 GitHub에 올리면 페이지가 바뀝니다.")
+
+# 미세먼지(PM10): 같은 자료로 PM10 모델을 돌려 따로 저장한다. 실패해도 PM2.5 예보는 그대로 둔다.
+if os.path.exists("results/week_model_wxn_pm10.pt"):
+    cmd10 = cmd + ["--target", "pm10", "--out", "docs/forecast_pm10.json"]
+    print(f"\n[실행] python {' '.join(cmd10[1:])}")
+    if subprocess.run(cmd10, env=env).returncode != 0:
+        print("  ! PM10 예보에서 멈췄습니다. PM2.5 예보는 저장됐습니다.")
+print("\n완료. docs/forecast.json (+ forecast_pm10.json) 을 GitHub에 올리면 페이지가 바뀝니다.")

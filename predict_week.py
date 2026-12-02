@@ -44,7 +44,17 @@ ap.add_argument("--cams", default=None, help="CAMS 대기질 예보 시간별 cs
 ap.add_argument("--stack", default="results/stack_cams_coef.json")
 ap.add_argument("--station", default="모현동")
 ap.add_argument("--out", default="docs/forecast.json")
+ap.add_argument("--target", default="pm25", choices=["pm25", "pm10"],
+                help="pm10 이면 미세먼지 모델·계수(_pm10)를 쓰고 결과를 --out 에 따로 저장")
 args = ap.parse_args()
+TG = args.target
+if TG == "pm10":   # 미세먼지는 같은 구조의 모델·계수 파일 이름에 _pm10 이 붙는다
+    if args.model == ap.get_default("model"):
+        args.model = ",".join(["results/week_model_wxn_pm10.pt"] + [f"results/week_model_wxn_pm10_s{i}.pt" for i in range(1, 8)])
+    if args.metrics == ap.get_default("metrics"):
+        args.metrics = "results/week_metrics_wxn_pm10.json"
+    if args.stack == ap.get_default("stack"):
+        args.stack = "results/stack_cams_coef_pm10.json"
 
 MODEL_FILES = [m for m in args.model.split(",") if Path(m).exists()]
 if args.cams and Path(args.stack).exists():
@@ -57,6 +67,7 @@ if not MODEL_FILES:
 ck = torch.load(MODEL_FILES[0], map_location="cpu")
 FEATURES, LEAD, DAYS_IN = ck["features"], ck["lead"], ck["days_in"]
 mu, sd = np.array(ck["mu"], np.float32), np.array(ck["sd"], np.float32)
+TI = FEATURES.index(TG)          # 출력(대상)의 정규화 기준 위치
 
 
 class WeekLSTM(nn.Module):
@@ -104,9 +115,10 @@ print(f"LSTM {len(MODELS)}개 평균")
 df = pd.read_csv(args.csv, encoding="utf-8-sig", parse_dates=["time"])
 hourly = df.set_index("time").sort_index()
 df["day"] = (df["time"] - pd.Timedelta(hours=1)).dt.normalize()
-real = df["pm25"].where(df["pm25_missing"] == 0)
+MISS = f"{TG}_missing" if f"{TG}_missing" in df else "pm25_missing"
+real = df[TG].where(df[MISS] == 0)
 day_mean = real.groupby(df["day"]).mean()
-day_cnt = (df["pm25_missing"] == 0).groupby(df["day"]).sum()
+day_cnt = (df[MISS] == 0).groupby(df["day"]).sum()
 
 if args.base:
     base = pd.Timestamp(args.base)
@@ -138,7 +150,7 @@ def run(x, f=None):
             ps = [m_(torch.tensor(x[None]), torch.tensor(f.reshape(1, -1))).numpy()[0] for m_ in MODELS]
         else:
             ps = [m_(torch.tensor(x[None])).numpy()[0] for m_ in MODELS]
-    return np.mean(ps, axis=0) * sd[0] + mu[0]
+    return np.mean(ps, axis=0) * sd[TI] + mu[TI]
 
 
 def norm_wx(rows):
@@ -148,7 +160,6 @@ def norm_wx(rows):
 # ---------------------------------------------------------------
 # CAMS 2단계 (계산은 stack_apply.py)
 # ---------------------------------------------------------------
-obs_day = df.groupby("day")["pm25"].mean()           # 그날 평균 (채운 값 포함, 학습 때와 같음)
 STK = None
 if args.cams and Path(args.stack).exists() and USE_WX:
     from stack_apply import Stacker, obs_features
@@ -160,7 +171,7 @@ if args.cams and Path(args.stack).exists() and USE_WX:
 def stack(b, p, wx_raw, allow=None):
     if STK is None:
         return p, [False] * LEAD
-    return STK.predict(b, p, wx_raw, obs_features(hourly, b), allow)
+    return STK.predict(b, p, wx_raw, obs_features(hourly, b, TG), allow)
 
 
 # ---------------------------------------------------------------
@@ -231,11 +242,11 @@ NOW_ALPHA = {0: 1.0, 3: 1.0, 6: 1.0, 9: 0.75, 12: 0.5, 15: 0.5, 18: 0.5, 21: 0.2
 today_hours = 0
 if not args.base:
     t0 = base + pd.Timedelta(days=1)
-    g = df[(df["time"] > t0) & (df["time"] <= t0 + pd.Timedelta(days=1)) & (df["pm25_missing"] == 0)]
+    g = df[(df["time"] > t0) & (df["time"] <= t0 + pd.Timedelta(days=1)) & (df[MISS] == 0)]
     if len(g):
         last_hr = int((g["time"].max() - t0).total_seconds() // 3600)
-        known = g["pm25"]
-        last3 = g[g["time"] > g["time"].max() - pd.Timedelta(hours=3)]["pm25"].mean()
+        known = g[TG]
+        last3 = g[g["time"] > g["time"].max() - pd.Timedelta(hours=3)][TG].mean()
         a = NOW_ALPHA[max(h for h in NOW_ALPHA if h <= last_hr)]
         rest = a * pred[0] + (1 - a) * last3
         before = pred[0]
@@ -248,11 +259,11 @@ print(f"입력: {(base - pd.Timedelta(days=DAYS_IN - 1)).date()} ~ {base.date()}
 
 daily = []
 for k, d in enumerate(tgt):
-    item = {"date": d.strftime("%Y-%m-%d"), "pm25": round(float(pred[k]), 1)}
+    item = {"date": d.strftime("%Y-%m-%d"), TG: round(float(pred[k]), 1)}
     if d in day_cnt.index and day_cnt[d] >= 18:
         item["actual"] = round(float(day_mean[d]), 1)
     daily.append(item)
-    print(f"  {item['date']}  예보 {item['pm25']:5.1f}  (LSTM {lstm_raw[k]:5.1f}, 2단계 {raw[k]:5.1f})"
+    print(f"  {item['date']}  예보 {item[TG]:5.1f}  (LSTM {lstm_raw[k]:5.1f}, 2단계 {raw[k]:5.1f})"
           + (f"   실제 {item['actual']:5.1f}" if "actual" in item else ""))
 
 # ---------------------------------------------------------------
@@ -262,7 +273,7 @@ accuracy = None
 if Path(args.metrics).exists():
     m = json.load(open(args.metrics, encoding="utf-8"))
     sim = Path("results/week_bias_sim.json")
-    page = Path("results/page_accuracy.json")
+    page = Path("results/page_accuracy.json" if TG == "pm25" else "results/page_accuracy_pm10.json")
     if STK is not None and page.exists():
         s_ = json.load(open(page, encoding="utf-8"))
         accuracy = {
@@ -293,6 +304,7 @@ print(f"가장 최근 측정: {current['time']}  PM2.5 {current['pm25']}  PM10 {
 
 out = {
     "is_sample": False,
+    "target": TG,
     "current": current,
     "station": args.station,
     "base_date": base.strftime("%Y-%m-%d"),

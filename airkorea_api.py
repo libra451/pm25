@@ -83,8 +83,10 @@ def to_hourly(raw):
     df = df.reindex(full)
     df.index.name = "time"
     miss = df["pm25"].isna().astype(int)
+    miss10 = df["pm10"].isna().astype(int)
     df = df.ffill().bfill()
     df["pm25_missing"] = miss.values
+    df["pm10_missing"] = miss10.values          # PM10 예보의 정답·오늘 칸 계산에 쓴다
     df["hour"] = df.index.hour
     df["dow"] = df.index.dayofweek
     return df

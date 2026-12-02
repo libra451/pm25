@@ -36,6 +36,11 @@
   .now .big { font-size: 22px; font-weight: 800; color: var(--g); }
   .now .sub { color: var(--sub); font-size: 14px; }
   .grid-top { display: grid; grid-template-columns: 340px 1fr; gap: 20px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tab { font: inherit; font-size: 15px; font-weight: 700; padding: 9px 18px; border-radius: 999px; cursor: pointer;
+         border: 1px solid var(--line); background: var(--card); color: var(--sub); }
+  .tab small { font-weight: 500; margin-left: 4px; }
+  .tab.on { background: var(--navy); border-color: var(--navy); color: #fff; }
   .panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; }
   .panel h2 { font-size: 16px; font-weight: 700; margin-bottom: 14px; display: flex;
               justify-content: space-between; align-items: baseline; }
@@ -103,7 +108,7 @@
 </head>
 <body>
 <div class="topbar"><div class="in">
-  <div class="brand">익산 초미세먼지(PM2.5) 주간 예보<small>지능정보시스템 프로젝트</small></div>
+  <div class="brand">익산 미세먼지 주간 예보<small>지능정보시스템 프로젝트</small></div>
   <div class="meta" id="meta"></div>
 </div></div>
 
@@ -111,17 +116,21 @@
 <footer id="foot"></footer>
 
 <script>
-// 환경부 PM2.5 예보 등급 (㎍/m³)
-const GRADES = [
-  { name: "좋음",     lo: 0,  max: 15,       color: "#2f74d0", tint: "#e8f1fc",
-    msg: "공기가 깨끗합니다. 바깥 활동에 지장이 없습니다." },
-  { name: "보통",     lo: 16, max: 35,       color: "#1f9d61", tint: "#e6f6ee",
-    msg: "무난한 수준입니다. 호흡기가 예민하면 조금 신경 쓰세요." },
-  { name: "나쁨",     lo: 36, max: 75,       color: "#e08a12", tint: "#fdf1df",
-    msg: "마스크를 챙기고, 밖에 오래 있는 일은 줄이는 게 좋습니다." },
-  { name: "매우나쁨", lo: 76, max: Infinity, color: "#d63c3c", tint: "#fbe7e7",
-    msg: "외출을 줄이고, 나간다면 마스크를 꼭 쓰세요." },
+// 환경부 예보 등급 (㎍/m³). 초미세먼지(PM2.5)와 미세먼지(PM10)는 구간이 다르다
+const GRADE_STYLE = [
+  { name: "좋음",     color: "#2f74d0", tint: "#e8f1fc", msg: "공기가 깨끗합니다. 바깥 활동에 지장이 없습니다." },
+  { name: "보통",     color: "#1f9d61", tint: "#e6f6ee", msg: "무난한 수준입니다. 호흡기가 예민하면 조금 신경 쓰세요." },
+  { name: "나쁨",     color: "#e08a12", tint: "#fdf1df", msg: "마스크를 챙기고, 밖에 오래 있는 일은 줄이는 게 좋습니다." },
+  { name: "매우나쁨", color: "#d63c3c", tint: "#fbe7e7", msg: "외출을 줄이고, 나간다면 마스크를 꼭 쓰세요." },
 ];
+const CUTS = { pm25: [0, 16, 36, 76], pm10: [0, 31, 81, 151] };
+const mkGrades = c => GRADE_STYLE.map((g, i) => ({ ...g, lo: c[i], max: i < 3 ? c[i + 1] - 1 : Infinity }));
+const KIND = {
+  pm25: { name: "초미세먼지", code: "PM2.5", other: "pm10", otherName: "미세먼지(PM10)", grades: mkGrades(CUTS.pm25), floor: 40 },
+  pm10: { name: "미세먼지", code: "PM10", other: "pm25", otherName: "초미세먼지(PM2.5)", grades: mkGrades(CUTS.pm10), floor: 90 },
+};
+let MODE = location.hash === "#pm10" ? "pm10" : "pm25";
+let GRADES = KIND[MODE].grades;
 const DOW = ["일", "월", "화", "수", "목", "금", "토"];
 
 const gradeOf = v => GRADES.findIndex(g => Math.round(v) <= g.max);
@@ -151,7 +160,7 @@ function face(gi, color) {
 // 예보 막대 + 실제 꺾은선, 배경에 등급 구간
 function chart(days, sel) {
   const W = 1040, H = 280, L = 44, R = 16, T = 16, B = 40;
-  const top = Math.max(40, ...days.map(x => Math.max(x.pm25, x.actual ?? 0))) * 1.15;
+  const top = Math.max(KIND[MODE].floor, ...days.map(x => Math.max(x.pm25, x.actual ?? 0))) * 1.15;
   const y = v => T + (H - T - B) * (1 - Math.min(v, top) / top);
   const cw = (W - L - R) / days.length;
   const x = i => L + cw * (i + 0.5);
@@ -184,6 +193,18 @@ function chart(days, sel) {
 }
 
 let DATA = null, sel = 0;
+const SRC = { pm25: null, pm10: null };   // 받은 원본. DATA는 지금 보는 쪽을 pm25 이름으로 맞춘 사본
+
+function pick() {
+  if (!SRC[MODE]) MODE = "pm25";
+  GRADES = KIND[MODE].grades;
+  const j = SRC[MODE];
+  DATA = { ...j, daily: j.daily.map(x => ({ ...x, pm25: x[MODE] })) };
+  if (j.current) DATA.current = { ...j.current, pm25: j.current[MODE], pm10: j.current[KIND[MODE].other] };
+  const upcoming = DATA.daily.filter(x => parseDate(x.date) >= today0());
+  if (upcoming.length > 0 && !DATA.is_sample) DATA.daily = upcoming;
+  sel = Math.min(sel, DATA.daily.length - 1);
+}
 
 
 function render() {
@@ -212,7 +233,7 @@ function render() {
         ${r.mae.map((v, k) => `<td class="${v === best[k] ? "best" : ""}">${v.toFixed(1)}</td>`).join("")}
         <td>${(r.mae.reduce((a, b) => a + b, 0) / n).toFixed(1)}</td></tr>`).join("")}
       </table></div>
-      <p class="note">테스트 기간 ${acc.test_period} (기준일 ${acc.test_samples}개)에서 하루 평균 PM2.5를 맞힌 평균 오차(MAE, ㎍/m³)${acc.note ? ", " + acc.note : ""}.
+      <p class="note">테스트 기간 ${acc.test_period} (기준일 ${acc.test_samples}개)에서 하루 평균 ${KIND[MODE].code}를 맞힌 평균 오차(MAE, ㎍/m³)${acc.note ? ", " + acc.note : ""}.
       작을수록 정확하며, 각 열에서 가장 작은 값은 초록색입니다.</p>`;
   }
 
@@ -222,13 +243,16 @@ function render() {
     nowHtml = `<div class="now" style="--g:${GRADES[ci].color}">
       <span class="lbl">지금</span>
       <span class="big">${GRADES[ci].name} · ${Math.round(c.pm25)} ㎍/m³</span>
-      <span class="sub">초미세먼지(PM2.5) · 미세먼지(PM10) ${Math.round(c.pm10)} ㎍/m³</span>
+      <span class="sub">${KIND[MODE].name}(${KIND[MODE].code}) · ${KIND[MODE].otherName} ${Math.round(c.pm10)} ㎍/m³</span>
       <span class="t">${ct.getMonth() + 1}월 ${ct.getDate()}일 ${ct.getHours()}시 측정값</span>
     </div>`;
   }
 
+  const tabs = SRC.pm10 ? `<div class="tabs">${["pm25", "pm10"].map(k =>
+    `<button class="tab ${k === MODE ? "on" : ""}" data-k="${k}">${KIND[k].name} <small>${KIND[k].code}</small></button>`).join("")}</div>` : "";
   document.getElementById("app").innerHTML = `
     ${notice}
+    ${tabs}
     ${nowHtml}
     <div class="grid-top">
       <section class="panel focus" style="--g:${g.color};--gt:${g.tint}">
@@ -261,7 +285,7 @@ function render() {
           }).join("")}
         </div>
         <div class="legend">
-          ${GRADES.map((G, i) => `<span><i style="background:${G.color}"></i>${G.name} ${i === 3 ? "76 이상" : G.lo + "~" + G.max}</span>`).join("")}
+          ${GRADES.map((G, i) => `<span><i style="background:${G.color}"></i>${G.name} ${i === 3 ? G.lo + " 이상" : G.lo + "~" + G.max}</span>`).join("")}
           <span>(환경부 기준, ㎍/m³)</span>
         </div>
       </section>
@@ -287,9 +311,10 @@ function render() {
           <dd>LSTM. 지난 7일(168시간) 동안의 모현동 PM2.5, PM10, O₃, NO₂, 시간대, 요일과
           주변 측정소 5곳(백령도, 군산 신풍동, 부안읍, 김제 요촌동, 전주 팔복동)의 PM2.5,
           그리고 앞으로 7일의 날씨 예보(바람, 비, 습도, 기온, 기압, 구름)를 보고 7일의 하루 평균을 한 번에 냅니다.
-          여기에 유럽 CAMS 대기질 예보(국외에서 넘어오는 오염까지 계산한 PM2.5 예보)를 더해 최종값을 내고,
+          여기에 유럽 CAMS 대기질 예보(국외에서 넘어오는 오염까지 계산한 예보)를 더해 최종값을 내고,
           매일 지난 2주 동안의 예보 오차를 계산해 꾸준히 높거나 낮게 나온 만큼 빼서 보정합니다.
-          새벽에 받을 수 있는 CAMS 예보는 4일 뒤까지라, 그 뒤는 CAMS 없이 내거나 4일 뒤 값을 참고합니다. 씨드만 다른 LSTM 8개의 예보를 평균해 씁니다. 오늘 칸은 지금까지 측정된 시간의 값을 반영해 다시 계산합니다.</dd>
+          새벽에 받을 수 있는 CAMS 예보는 4일 뒤까지라, 그 뒤는 CAMS 없이 내거나 4일 뒤 값을 참고합니다. 씨드만 다른 LSTM 8개의 예보를 평균해 씁니다. 오늘 칸은 지금까지 측정된 시간의 값을 반영해 다시 계산합니다.
+          초미세먼지(PM2.5)와 미세먼지(PM10)는 같은 방식으로 모델을 따로 학습해 냅니다.</dd>
           <dt>한계</dt>
           <dd>날씨 예보가 틀리면 미세먼지 예보도 같이 틀립니다. 며칠 뒤로 갈수록 날씨 예보가 부정확해져서 오차가 커집니다.
           모현동 측정소 한 곳을 기준으로 한 예보입니다.
@@ -302,22 +327,28 @@ function render() {
     `생성 ${DATA.generated_at} · 자료 출처: 한국환경공단 에어코리아, 날씨 Open-Meteo (CC BY 4.0), 대기질 예보 Copernicus Atmosphere Monitoring Service (CAMS)`;
   document.querySelectorAll(".day").forEach(el =>
     el.addEventListener("click", () => { sel = +el.dataset.i; render(); }));
+  document.querySelectorAll(".tab").forEach(el =>
+    el.addEventListener("click", () => {
+      MODE = el.dataset.k; history.replaceState(null, "", MODE === "pm10" ? "#pm10" : location.pathname);
+      pick(); render();
+    }));
 }
 
 // 새 예보를 받아 다시 그린다. 처음 열 때, 탭으로 돌아올 때, 열어 둔 채로 10분마다.
 let lastGen = null;
+function getJson(name) {
+  return fetch(name + "?t=" + Date.now(), { cache: "no-store" })
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+}
 function load() {
-  fetch("forecast.json?t=" + Date.now(), { cache: "no-store" })
-    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .then(j => {
-      // 오늘 날짜가 바뀌었을 수도 있으니 예보가 같아도 다시 거른다
-      const keepSel = (lastGen === j.generated_at) ? sel : 0;
+  Promise.all([getJson("forecast.json"), getJson("forecast_pm10.json").catch(() => null)])
+    .then(([j, j10]) => {
+      // 오늘 날짜가 바뀌었을 수도 있으니 예보가 같아도 다시 거른다 (지난 날짜는 숨기고 오늘부터)
+      if (lastGen !== j.generated_at) sel = 0;
       lastGen = j.generated_at;
-      DATA = j;
-      // 지난 날짜는 숨기고 오늘부터 보여준다 (남는 날이 없으면 지난 기간 시연으로 보고 그대로 둔다)
-      const upcoming = DATA.daily.filter(x => parseDate(x.date) >= today0());
-      if (upcoming.length > 0 && !DATA.is_sample) DATA.daily = upcoming;
-      sel = Math.min(keepSel, DATA.daily.length - 1);
+      SRC.pm25 = j;
+      SRC.pm10 = j10 && j10.daily && j10.daily[0] && j10.daily[0].pm10 != null ? j10 : null;
+      pick();
       render();
     })
     .catch(e => {

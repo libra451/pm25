@@ -25,7 +25,9 @@ from sklearn.preprocessing import StandardScaler
 
 from weather_feat import daily_weather, prevruns_daily
 
-LEAD, BAD = 7, 35.5
+import os as _os
+TARGET = _os.environ.get("TARGET", "pm25")          # TARGET=pm10 python stack_cams.py → 미세먼지
+LEAD, BAD = 7, (35.5 if TARGET == "pm25" else 80.5)
 FIT_END = pd.Timestamp("2023-12-31")
 FOLDS = [("2023-03-31", "2023-06-30"), ("2023-06-30", "2023-09-30"), ("2023-09-30", "2023-12-31")]
 WEIGHTS = [0.0, 0.25, 0.5, 0.75, 1.0]
@@ -33,8 +35,9 @@ BIAS_OPTIONS = [(0, 0.0), (14, 0.5), (14, 1.0), (28, 0.5), (28, 1.0)]
 import os
 import sys
 N_MODELS = int(sys.argv[1]) if len(sys.argv) > 1 else 8          # 씨드만 다른 LSTM 몇 개를 평균할지 (4개보다 8개가 조금 나았음)
-MODEL_FILES = (["results/week_model_wxn.pt"] + [f"results/week_model_wxn_s{i}.pt" for i in range(1, N_MODELS)])
-OUT_TAG = "" if N_MODELS == 8 else f"_n{N_MODELS}"
+_T = "" if TARGET == "pm25" else "_pm10"
+MODEL_FILES = ([f"results/week_model_wxn{_T}.pt"] + [f"results/week_model_wxn{_T}_s{i}.pt" for i in range(1, N_MODELS)])
+OUT_TAG = ("" if N_MODELS == 8 else f"_n{N_MODELS}") + _T
 
 
 class WeekLSTMWx(nn.Module):
@@ -59,6 +62,7 @@ for mf in MODEL_FILES:
     MODELS.append(m_)
 FEATS, DIN = ck["features"], ck["days_in"]
 mu, sd = np.array(ck["mu"], np.float32), np.array(ck["sd"], np.float32)
+TI = FEATS.index(TARGET)
 w_mu, w_sd = np.array(ck["w_mu"], np.float32), np.array(ck["w_sd"], np.float32)
 
 # ---------------------------------------------------------------
@@ -79,11 +83,18 @@ def build(csv, start):
     days = list(df["day"].unique())
     nd = len(days)
     H = ((df[FEATS].values.astype(np.float32) - mu) / sd).reshape(nd, 24, len(FEATS))
-    real = df["pm25"].where(df["pm25_missing"] == 0)
+    if TARGET == "pm25":
+        miss = df["pm25_missing"]
+    elif "pm10_missing" in df:
+        miss = df["pm10_missing"]
+    else:
+        m10 = pd.read_csv("data/processed/모현동_pm10_missing.csv", encoding="utf-8-sig", parse_dates=["time"])
+        miss = df["time"].map(m10.set_index("time")["pm10_missing"]).fillna(1).astype(int)
+    real = df[TARGET].where(miss == 0)
     dmean = real.groupby(df["day"]).mean().values
-    dok = ((df["pm25_missing"] == 0).groupby(df["day"]).sum() >= 18).values
-    dfill = 1 - (df["pm25_missing"] == 0).groupby(df["day"]).sum().values / 24
-    raw_pm = df["pm25"].values.reshape(nd, 24)
+    dok = ((miss == 0).groupby(df["day"]).sum() >= 18).values
+    dfill = 1 - (miss == 0).groupby(df["day"]).sum().values / 24
+    raw_pm = df[TARGET].values.reshape(nd, 24)
     raw_bn = df["pm25_baengnyeong"].values.reshape(nd, 24)
 
     rng = np.random.default_rng(0)
@@ -108,12 +119,13 @@ def build(csv, start):
         f = ((wraw - w_mu) / w_sd).astype(np.float32).reshape(1, -1)
         x = H[i - DIN + 1:i + 1].reshape(-1, len(FEATS))
         with torch.no_grad():
-            p = np.mean([m_(torch.tensor(x[None]), torch.tensor(f)).numpy()[0] for m_ in MODELS], axis=0) * sd[0] + mu[0]
+            p = np.mean([m_(torch.tensor(x[None]), torch.tensor(f)).numpy()[0] for m_ in MODELS], axis=0) * sd[TI] + mu[TI]
         for k in range(LEAD):
             t = tg[k]
             recs.append({"base_day": b, "lead": k + 1, "target_day": t,
                          "actual": dmean[i + k + 1] if dok[i + k + 1] else np.nan, "base_pred": float(p[k]),
                          "obs_base": float(raw_pm[i].mean()), "obs_last6": float(raw_pm[i, -6:].mean()),
+                         "base_C": float(raw_pm[i - DIN + 1:i + 1].mean()),
                          "bn_base": float(raw_bn[i].mean()), "bn_last6": float(raw_bn[i, -6:].mean()),
                          "wx_wind": float(wraw[k, 5]), "wx_u": float(wraw[k, 6]), "wx_v": float(wraw[k, 7]),
                          "wx_rain": float(wraw[k, 2]), "wx_humid": float(wraw[k, 1]),
@@ -133,13 +145,14 @@ print(f"[1] LSTM {len(MODELS)}개 평균 예보 {R0.base_day.nunique()}개 기�
 # ---------------------------------------------------------------
 c = pd.read_csv("data/raw/cams.csv", encoding="utf-8-sig")
 c["day"] = pd.to_datetime(c["time"]).dt.normalize()
-CAMS = c.groupby(["point", "day"])[["pm2_5", "dust", "aerosol_optical_depth"]].mean().unstack(0)
+CAMS = c.groupby(["point", "day"])[["pm2_5", "pm10", "dust", "aerosol_optical_depth"]].mean().unstack(0)
 CAMS.columns = [f"cams_{v}_{p}" for v, p in CAMS.columns]
 points = sorted(c["point"].unique())
 print(f"[2] CAMS 지점: {', '.join(points)}")
 
 BASE_X = ["base_pred", "obs_base", "wx_wind", "wx_u", "wx_v", "wx_rain", "wx_humid", "doy_sin", "doy_cos"]
-SETS = {"기본": BASE_X + ["cams_pm2_5_iksan", "cams_pm2_5_yellowsea", "cams_dust_iksan",
+CMAIN = "cams_pm2_5" if TARGET == "pm25" else "cams_pm10"
+SETS = {"기본": BASE_X + [f"{CMAIN}_iksan", f"{CMAIN}_yellowsea", "cams_dust_iksan",
                          "cams_aerosol_optical_depth_iksan", "cams_base"]}
 extra_pts = [p for p in ["baengnyeong", "qingdao", "beijing", "shanghai"] if p in points]
 if extra_pts:
@@ -159,7 +172,7 @@ def with_cams(r, max_lead):
     cday = r["base_day"] + pd.to_timedelta(np.minimum(r["lead"], max_lead), unit="D")
     for col in CAMS_COLS:
         r[col] = CAMS[col].reindex(cday).values
-    r["cams_base"] = CAMS["cams_pm2_5_iksan"].reindex(r["base_day"]).values
+    r["cams_base"] = CAMS[f"{CMAIN}_iksan"].reindex(r["base_day"]).values
     for name, (col, d) in FLOW.items():
         if col in r:
             r[name] = r[col] * (np.maximum(r["wx_u"], 0) if d == "w" else np.maximum(-r["wx_v"], 0))
@@ -287,7 +300,8 @@ def apply(R, cfg):
 
 def grade(v):
     v = np.round(v)
-    return np.select([v <= 15, v <= 35, v <= 75], ["좋음", "보통", "나쁨"], "매우나쁨")
+    cut = [15, 35, 75] if TARGET == "pm25" else [30, 80, 150]     # 환경부 기준
+    return np.select([v <= cut[0], v <= cut[1], v <= cut[2]], ["좋음", "보통", "나쁨"], "매우나쁨")
 
 
 def report(r, cols, title):
@@ -315,24 +329,39 @@ for ml in (4, 5):
     te["final"] = apply(te, cfg)
     te["final_fix"] = roll_fix(te, "final", cfg["bias_days"], cfg["bias_strength"])
     te["base_fix"] = roll_fix(te, "base_pred", 28, 1.0)
-    res[f"m{ml}"] = report(te, {"LSTM 4개 + 28일 보정 (CAMS 없이)": "base_fix", "2단계 (보정 전)": "final",
-                                "2단계 + 보정 (최종)": "final_fix"},
+    res[f"m{ml}"] = report(te, {f"LSTM {N_MODELS}개 + 28일 보정 (CAMS 없이)": "base_fix", "2단계 (보정 전)": "final",
+                                "2단계 + 보정 (최종)": "final_fix", "최근 7일 평균 유지": "base_C"},
                            f"[4] 2024년 테스트, CAMS {ml}일 뒤까지")
+    # 최근 기간(2026년 가을)에도 같은 계수로 적용 (섞는 비율·보정 방식을 고를 때 본 기간이라 조금 유리)
+    rr = with_cams(RR, ml).copy()
+    rr["final"] = apply(rr, cfg)
+    rr = rr.sort_values(["base_day", "lead"])
+    rr["final_fix"] = roll_fix(rr, "final", cfg["bias_days"], cfg["bias_strength"])
+    res[f"m{ml}_recent"] = report(rr, {f"LSTM {N_MODELS}개만": "base_pred", "최종": "final_fix",
+                                       "최근 7일 평균 유지": "base_C"},
+                                  f"[5] 최근 기간 {rr.base_day.min().date()} ~ {rr.base_day.max().date()}, CAMS {ml}일 뒤까지")
+    rr.to_csv(f"results/stack_cams_recent_m{ml}{OUT_TAG}.csv", index=False, encoding="utf-8-sig")
     te.to_csv(f"results/stack_cams_test2024_m{ml}{OUT_TAG}.csv", index=False, encoding="utf-8-sig")
     if ml == 4:
         te4 = te
 
-json.dump({"models": MODEL_FILES, "sets": {"m4": cfgs["m4"], "m5": cfgs["m5"]},
+json.dump({"models": MODEL_FILES, "target": TARGET, "sets": {"m4": cfgs["m4"], "m5": cfgs["m5"]},
            "note": "최종 = w × (intercept + coef·(x-mean)/scale) + (1-w) × LSTM. 그날 CAMS가 5일 뒤까지 꽉 차면 m5, 아니면 m4"},
           open(f"results/stack_cams_coef{OUT_TAG}.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 json.dump(res, open(f"results/stack_cams{OUT_TAG}.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
 # 페이지 정확도 표 (새벽 예보 기준인 m4로 보수적으로)
-near = pd.read_csv("results/week_test_predictions_near.csv", parse_dates=["base_day"])[["base_day", "lead", "lstm", "base_C"]]
-pa = te4.merge(near, on=["base_day", "lead"], how="left").dropna(subset=["actual"])
+if TARGET == "pm25":
+    near = pd.read_csv("results/week_test_predictions_near.csv", parse_dates=["base_day"])[["base_day", "lead", "lstm", "base_C"]]
+    pa = te4.drop(columns=["base_C"]).merge(near, on=["base_day", "lead"], how="left").dropna(subset=["actual"])
+    page_rows = [(f"LSTM {N_MODELS}개 + 날씨 + CAMS + 최근 오차 보정 (이 페이지)", "final_fix"),
+                 ("LSTM + 날씨 + 최근 오차 보정", "base_fix"), ("LSTM, 날씨 없이", "lstm"), ("최근 7일 평균 유지", "base_C")]
+else:
+    pa = te4.dropna(subset=["actual"])
+    page_rows = [(f"LSTM {N_MODELS}개 + 날씨 + CAMS + 최근 오차 보정 (이 페이지)", "final_fix"),
+                 ("LSTM + 날씨 + 최근 오차 보정", "base_fix"), ("최근 7일 평균 유지", "base_C")]
 rows = {}
-for name, c_ in [(f"LSTM {N_MODELS}개 + 날씨 + CAMS + 최근 오차 보정 (이 페이지)", "final_fix"),
-                 ("LSTM + 날씨 + 최근 오차 보정", "base_fix"), ("LSTM, 날씨 없이", "lstm"), ("최근 7일 평균 유지", "base_C")]:
+for name, c_ in page_rows:
     rows[name] = [round(float((pa[pa.lead == k][c_] - pa[pa.lead == k].actual).abs().mean()), 2) for k in range(1, 8)]
 json.dump({"period": "2024-01-20 ~ 2024-12-31", "base_days": int(pa.base_day.nunique()), "rows": rows,
            "note": "그때 실제로 나왔던 날씨 예보를 넣어 잰 오차. CAMS는 지난 기간 자료라 2일 뒤 이후는 실제보다 조금 유리할 수 있음. "
