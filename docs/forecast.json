@@ -2,41 +2,42 @@
   "is_sample": false,
   "target": "pm25",
   "current": {
-    "time": "2026-12-07 11:00",
-    "pm25": 5.0,
-    "pm10": 6.0
+    "time": "2026-12-07 22:00",
+    "pm25": 4.0,
+    "pm10": 5.0
   },
   "station": "모현동",
   "base_date": "2026-12-06",
-  "generated_at": "2026-12-07 11:46",
+  "generated_at": "2026-12-07 22:58",
   "daily": [
     {
       "date": "2026-12-07",
-      "pm25": 2.8
+      "pm25": 2.8,
+      "actual": 2.6
     },
     {
       "date": "2026-12-08",
-      "pm25": 6.0
+      "pm25": 6.5
     },
     {
       "date": "2026-12-09",
-      "pm25": 3.2
+      "pm25": 2.8
     },
     {
       "date": "2026-12-10",
-      "pm25": 3.7
+      "pm25": 3.2
     },
     {
       "date": "2026-12-11",
-      "pm25": 7.3
+      "pm25": 8.7
     },
     {
       "date": "2026-12-12",
-      "pm25": 11.6
+      "pm25": 12.7
     },
     {
       "date": "2026-12-13",
-      "pm25": 15.8
+      "pm25": 15.7
     }
   ],
   "bias_correction": [
@@ -57,7 +58,7 @@
     true,
     true
   ],
-  "today_observed_hours": 11,
+  "today_observed_hours": 22,
   "accuracy": {
     "test_period": "2024-01-20 ~ 2024-12-31",
     "test_samples": 341,
